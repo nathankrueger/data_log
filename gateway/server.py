@@ -14,7 +14,10 @@ Configuration is loaded from config/gateway_config.json:
         {"class": "LoRaRSSI", "interval_sec": 0, "config": {"nodes": ["ab01-7"]}}
     ],
     "local_sensor_interval_sec": 5,
+    "node_aliases": {"ab01-7": "Patio"},
 
+"node_aliases" maps a node's radio id to the name its readings are published
+under (dashboard, web UI, history); edit it from the web UI's Settings.
 Each local sensor may set its own "interval_sec" (default:
 local_sensor_interval_sec). LoRaRSSI/LoRaSNR log link quality for the listed
 nodes only; interval_sec 0 logs every packet, N logs at most the latest packet
@@ -40,6 +43,8 @@ import sys
 import time
 from pathlib import Path
 
+from gateway.aliases import CONFIG_KEY as ALIASES_CONFIG_KEY
+from gateway.aliases import NodeAliases
 from gateway.command_queue import CommandQueue
 from gateway.sensor_collection import (
     FEED_SIZE_DEFAULT,
@@ -148,6 +153,12 @@ def run_gateway(
     if logger_service.recording:
         logger.info(f"History recording active ({logger_dir})")
 
+    # Node aliases: the names readings are published under (dashboard,
+    # live UI, history). Applied to the collector before any packet arrives.
+    node_aliases = NodeAliases(
+        collector, logger_service, config_path, config.get(ALIASES_CONFIG_KEY)
+    )
+
     if dashboard_url:
         logger.info(f"Gateway '{node_id}' posting to {dashboard_url}")
     else:
@@ -210,6 +221,7 @@ def run_gateway(
     )
     command_server.set_sensor_collector(collector)
     command_server.set_logger_service(logger_service)
+    command_server.set_aliases(node_aliases)
     command_server.set_node_order(web_config.get("node_order", []))
     command_server.set_gateway_state(gateway_state)
     command_server.start()

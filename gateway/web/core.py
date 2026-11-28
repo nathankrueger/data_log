@@ -18,12 +18,16 @@ JSON_TYPE = "application/json"
 
 
 class HTTPError(Exception):
-    """Raise from a route handler to return a JSON error response."""
+    """
+    Raise from a route handler to return a JSON error response:
+    {"error": error, **extra}. (Not named `message`: handlers pass a
+    `message=` detail, e.g. HTTPError(503, "unavailable", message="...").)
+    """
 
-    def __init__(self, status: int, message: str, **extra: Any):
-        super().__init__(message)
+    def __init__(self, status: int, error: str, **extra: Any):
+        super().__init__(error)
         self.status = status
-        self.message = message
+        self.message = error
         self.extra = extra
 
 

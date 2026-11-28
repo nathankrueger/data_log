@@ -7,6 +7,7 @@
         {"class": "LoRaSNR", "interval_sec": 600, "config": {"nodes": ["ab01-7"]}}
     ],
     "local_sensor_interval_sec": 5,
+    "node_aliases": {"ab01-7": "Patio", "ab01-8": "Back fence"},
     "lora": {
         "n2g_frequency_mhz": 915.0,
         "g2n_frequency_mhz": 915.5,

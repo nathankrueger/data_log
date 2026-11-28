@@ -7,9 +7,12 @@ Preview the gateway web UI with synthetic sensor data - no radio, no sensors.
 
 Simulates a handful of nodes: a local gateway BME280, two battery loggers
 over LoRa (one drops out of range periodically), and a slow-reporting node.
+They have radio ids like real nodes; two start with names (Settings → Node
+names), the slow one doesn't, so naming it shows the history rename.
 Uses its own data directory (default /tmp/gateway-web-demo) so it never
-touches the real logger database. Command endpoints respond, but nothing is
-transmitted (there is no transceiver).
+touches the real logger database or gateway config: names, feed size and node
+order persist in demo_config.json there. Command endpoints respond, but
+nothing is transmitted (there is no transceiver).
 
 --backfill-hours writes that much synthetic history straight into the demo
 database at startup so the charts' zoom levels and rollups have something
@@ -19,6 +22,7 @@ to show immediately.
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import math
 import random
@@ -29,6 +33,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from gateway.aliases import CONFIG_KEY as ALIASES_KEY  # noqa: E402
+from gateway.aliases import NodeAliases  # noqa: E402
 from gateway.command_queue import CommandQueue  # noqa: E402
 from gateway.sensor_collection import SensorDataCollector  # noqa: E402
 from gateway.timeseries import LoggerService  # noqa: E402
@@ -81,10 +87,12 @@ def _shed_readings(t: float):
 
 NODES = {
     "demo-gateway": (True, 5.0, "BME280", _gateway_readings, None),
-    "patio": (False, 15.0, "BME280", _patio_readings, -78),
-    "trail-cam": (False, 30.0, "MMA8452", _trail_readings, -104),
-    "shed": (False, 120.0, "ADS1115", _shed_readings, -91),
+    "ab01-7": (False, 15.0, "BME280", _patio_readings, -78),
+    "ab01-9": (False, 30.0, "MMA8452", _trail_readings, -104),
+    "pz2w3": (False, 120.0, "ADS1115", _shed_readings, -91),
 }
+# Names the demo starts with (the slow pz2w3 is left unnamed)
+DEMO_ALIASES = {"ab01-7": "Patio", "ab01-9": "Trail cam"}
 
 
 def _readings(sensor_class: str, fn, t: float) -> list[SensorReading]:
@@ -95,8 +103,8 @@ def _readings(sensor_class: str, fn, t: float) -> list[SensorReading]:
 
 
 def _out_of_range(node: str, t: float) -> bool:
-    # trail-cam wanders out of range for 10 minutes every hour
-    return node == "trail-cam" and (t % 3600) < 600
+    # The trail cam wanders out of range for 10 minutes every hour
+    return node == "ab01-9" and (t % 3600) < 600
 
 
 def run_nodes(collector: SensorDataCollector, stop: threading.Event) -> None:
@@ -130,8 +138,9 @@ def backfill(service: LoggerService, collector: SensorDataCollector, hours: floa
         t = t0
         while t < end:
             if not _out_of_range(node, t):
+                name = collector.name_of(node)  # history is recorded under the node's name
                 dps = [
-                    {"id": make_sensor_id(node, r.sensor_class, r.name), "value": r.value}
+                    {"id": make_sensor_id(name, r.sensor_class, r.name), "value": r.value}
                     for r in _readings(cls, fn, t)
                 ]
                 rec.ingest(dps, t)
@@ -161,11 +170,23 @@ def main() -> None:
     service = LoggerService(args.data_dir, collector=collector, flush_interval=args.flush)
     service.start()
 
+    # A gateway config of the demo's own (the real one is never touched)
+    config_path = Path(args.data_dir) / "demo_config.json"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    if not config_path.exists():
+        config_path.write_text(json.dumps({ALIASES_KEY: DEMO_ALIASES}, indent=4) + "\n")
+    config = json.loads(config_path.read_text())
+    aliases = NodeAliases(collector, service, str(config_path), config.get(ALIASES_KEY))
+    state.config_path = str(config_path)
+
     queue = CommandQueue(wait_timeout=5.0)
     state.command_queue = queue
-    web = WebServer(port=args.port, command_queue=queue, config_path="")
+    web = WebServer(port=args.port, command_queue=queue, config_path=str(config_path))
     web.set_sensor_collector(collector)
     web.set_logger_service(service)
+    web.set_aliases(aliases)
+    web.set_node_order(config.get("web", {}).get("node_order", []))
+    collector.set_feed_size(config.get("web", {}).get("feed_size", 200))
     web.set_gateway_state(state)
     web.start()
 

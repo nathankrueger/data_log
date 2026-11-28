@@ -46,6 +46,7 @@ data_log/
 │   ├── command_queue.py       # CommandQueue, PendingCommand, DiscoveryRequest
 │   ├── transceiver.py         # LoRaTransceiver thread
 │   ├── sensor_collection.py   # SensorDataCollector (+ live feed/nodes/catalog), DashboardClient, LocalSensorReader
+│   ├── aliases.py             # NodeAliases: names nodes publish under (validation, persistence, renames)
 │   ├── params.py              # Gateway parameter registry
 │   ├── http_handler.py        # Compat shim -> gateway.web (CommandServer = WebServer)
 │   ├── web/                   # HTTP server: command API + browser UI
@@ -54,6 +55,7 @@ data_log/
 │   │   ├── static_files.py    # Cached static serving (ETag, gzip)
 │   │   ├── routes_commands.py # /command, /discover, /gateway/*, /{cmd}, /{cmd}/{node} (registered LAST)
 │   │   ├── routes_live.py     # /api/status, /api/readings, /api/feed, /api/params
+│   │   ├── routes_aliases.py  # /api/aliases, /api/aliases/rename (node names)
 │   │   ├── routes_logger.py   # /api/logger/*
 │   │   ├── routes_pages.py    # /, /logger, /static/*, /favicon.ico
 │   │   └── static/            # index.html, logger.html, css/, js/ (ES modules), vendor/ (uPlot)
@@ -228,7 +230,7 @@ One in-process `ThreadingHTTPServer` (HTTP/1.1 keep-alive, thread per connection
 - Route order matters: `routes_commands.register()` goes last because `GET /{cmd}` and `GET /{cmd}/{node}` are catch-alls. Names in `RESERVED_SEGMENTS` or containing `.` are never sent over LoRa (browser requests like `/favicon.ico` used to be broadcast as commands).
 - Command API responses keep the historical JSON format (`json_response(..., compact=False)`); UI APIs use compact JSON.
 - Feed: `SensorDataCollector` keeps a bounded deque of tuples with contiguous sequence numbers; `GET /api/readings?after=SEQ&epoch=E` returns only new entries. Size is set from the UI (`PUT /api/feed`), persisted as `web.feed_size`. A collapsed feed card isn't polled; its badge uses `feed.count` from `/api/status`. The time column shows dates only while a visible row is from before today (rollover or quiet nodes), re-checked every poll so midnight flips it.
-- UI JS: build DOM with `h()` from `js/common.js` (text is never parsed as HTML — node/sensor names come off the radio).
+- UI JS: build DOM with `h()` from `js/common.js` (text is never parsed as HTML — node/sensor names come off the radio). `replaceChildren()` prints a `null` argument as text: filter nulls out first. Toasts join the top layer (manual popover) so they show above an open modal.
 - UI conventions in `js/common.js`: every scroll region gets edge fades (`.scroll` / `[data-fade-axis]` via `initScrollFades()`, or `scrollFade(el)` for regions built later; set `data-fade-sticky` for sticky headers; keep borders/backgrounds on a wrapper, not the masked scroller). Reorderable cards use `sortable()` + `dragHandle()` (items need `data-id`; renders must not reorder the DOM while `.active`). A drag gesture must always end: listeners live on `window`, a mouse move with no button down ends a missed release, blur/hidden cancels, and cleanup has a timeout fallback. `sortable(..., {rows: N})` is the row layout used by charts. Items flow N to a row, `data-new-row` starts a row, and `applyFlow()` marks a chart alone in its row `.wide` (it spans the grid). Drop zones are measured from the dragged card's center, not the pointer. A clear move up or down (`NEW_ROW_TRAVEL`, about 100 px for a full chart) into the band above or below a row gives the item its own row. Anything else places it beside a card in that row, so a sideways drag only reorders. `move()` (arrow keys, menu) swaps slots with a neighbour. Collapsible cards are `<details data-collapse-key>` via `initCollapsibles()`. Chart cards instead use a chevron button with per-browser `chart.<id>.collapsed`, and nothing is fetched while a chart is collapsed. `showMenu()` items may be checkboxes (`checked` + `onToggle`, the menu stays open). Node card order persists as `web.node_order`. Chart order, row starts (`new_row`) and `auto_range` persist in `logger.json`.
 - Theme: dark by default (each page ships `<html data-theme="dark">`); the theme button toggles dark/light and saves `gw.theme`. There is no "follow the OS" state: in a 3-state cycle one click is always a visual no-op.
 - Preview without hardware: `python scripts/web_demo.py [--backfill-hours 72]` → http://localhost:5002/
@@ -257,6 +259,7 @@ Opt-in, for watching battery loggers away from home (at home the Pi 5 dashboard 
 - **No thread may die silently.** Every loop body catches `Exception` and keeps going; anything that must stay up has a watchdog in the `run_gateway()` main loop (every 30 s: `LoggerService.check_health()` restarts a dead or corrupt-DB recorder with exponential backoff).
 - **Everything keyed by radio input is bounded:** collector nodes/series (`MAX_NODES`/`MAX_SERIES`, least-recently-heard evicted), feed deque, recorder buffer (`MAX_PENDING`, newest kept), HTTP connections (`MAX_CONNECTIONS`, excess closed), request bodies (1 MB), series/time range per logger query.
 - **UI/logging bookkeeping never blocks the dashboard POST path:** `add_readings()` isolates live-state and listener failures.
+- **Renames never lose or double-count:** `rename_series` is one transaction; `Recorder.rename()` drops the accumulators of every sid involved and remaps the write buffer and key map under the buffer lock (ingest looks keys up under it too), so nothing is ever buffered under a retired sid (SQLite may reuse the number). Tests: `tests/test_aliases.py`.
 - **Self-healing storage:** a damaged `timeseries.db` (SQLITE_CORRUPT/NOTADB, see `store.is_corruption`) is moved aside as `*.corrupt-<stamp>` and recording continues on a fresh file; an unparseable `logger.json` is moved aside, and malformed chart entries are repaired on load. Nothing is ever deleted automatically.
 - **Web server never gives up:** bind failures retry with backoff, and an accept-loop failure rebuilds the server.
 - **Config writes are serialized** (`utils/config_persistence` holds a lock) because HTTP handlers now run concurrently.
@@ -327,6 +330,16 @@ JSON config files in `config/`:
 - `gateway_config.json` - Dashboard URL, local sensors, LED, display settings
 
 See `.example` files for templates. Actual config files are gitignored.
+
+### Node names (aliases)
+
+`node_aliases: {radio_id: name}` in `gateway_config.json`, edited from the UI's Settings dialog (`js/settings.js`, gear in the top bar; settings are collapsible groups, "Node names" is the first). Logic lives in `gateway/aliases.py` (`NodeAliases`).
+
+- **Radio id vs name.** A node is keyed by its radio id everywhere it is *identified*: commands, `web.node_order`, link-sensor `nodes` lists, feed filter chips, `get_nodes()` ids. Its *name* (alias, else radio id) is what readings are *published* under: `SensorDataCollector.add_readings()` builds series ids, display names and tags from it, so the dashboard POST, live state and recorder all agree. Aliased dashboard datapoints also carry the radio id as an extra tag.
+- **Validation** (`validate_table`, mirrored in `settings.js`): 1–32 chars of letters, digits, space, `-`, `_`, starting/ending alphanumeric. No two nodes may publish under names with the same `sensor_id_part` (case, space and `-` vs `_` collide), counting live nodes, the table and nodes with stored history. The whole table is saved at once, so swaps work. Bad entries in the config are skipped at boot, never fatal.
+- **A name change** applies to new readings at once: the collector re-keys its live series in one pass (`set_aliases`), and `LoggerService.follow_node()` points chart series at the new ids so recording never silently stops. At boot `follow_names()` reconciles charts with the table (hand edits, interrupted renames). Feed rows keep the name they arrived under.
+- **History under an older name** stays there until the user clicks Rename (`POST /api/aliases/rename {node, from}`). `TimeSeriesStore.rename_series()` re-keys the registry row (O(1)) or, if the new id already has data, folds the smaller series into the larger. Rollups merge exactly, and a sample on a millisecond the other side already holds moves to a free millisecond of the same second (same buckets). It refuses to merge into another node's history.
+- `series.radio` (schema v2) records which node each stored series came from; v1 rows are migrated with `radio = node`, and `list_series()` reads v1 files read-only too. Chart `series_meta` carries `radio` (old entries fall back to `node`).
 
 ### Gateway local sensors and per-node RSSI/SNR logging
 

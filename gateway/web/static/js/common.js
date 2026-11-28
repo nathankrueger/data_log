@@ -74,6 +74,9 @@ const ICONS = {
   sliders: '<path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/>',
   list: '<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/>',
   grip: '<circle cx="9" cy="6" r="1.5" fill="currentColor" stroke="none"/><circle cx="15" cy="6" r="1.5" fill="currentColor" stroke="none"/><circle cx="9" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="9" cy="18" r="1.5" fill="currentColor" stroke="none"/><circle cx="15" cy="18" r="1.5" fill="currentColor" stroke="none"/>',
+  gear: '<path d="M10.08 5.06L10.42 2.53A9.6 9.6 0 0 1 13.58 2.53L13.92 5.06A7.2 7.2 0 0 1 15.55 5.73L17.57 4.18A9.6 9.6 0 0 1 19.82 6.43L18.27 8.45A7.2 7.2 0 0 1 18.94 10.08L21.47 10.42A9.6 9.6 0 0 1 21.47 13.58L18.94 13.92A7.2 7.2 0 0 1 18.27 15.55L19.82 17.57A9.6 9.6 0 0 1 17.57 19.82L15.55 18.27A7.2 7.2 0 0 1 13.92 18.94L13.58 21.47A9.6 9.6 0 0 1 10.42 21.47L10.08 18.94A7.2 7.2 0 0 1 8.45 18.27L6.43 19.82A9.6 9.6 0 0 1 4.18 17.57L5.73 15.55A7.2 7.2 0 0 1 5.06 13.92L2.53 13.58A9.6 9.6 0 0 1 2.53 10.42L5.06 10.08A7.2 7.2 0 0 1 5.73 8.45L4.18 6.43A9.6 9.6 0 0 1 6.43 4.18L8.45 5.73A7.2 7.2 0 0 1 10.08 5.06Z" stroke-width="1.8"/><circle cx="12" cy="12" r="3"/>',
+  tag: '<path d="M3.5 12.1V4.6a1.1 1.1 0 0 1 1.1-1.1h7.5c.3 0 .6.1.8.3l7.8 7.8a1.1 1.1 0 0 1 0 1.6l-7.5 7.5a1.1 1.1 0 0 1-1.6 0l-7.8-7.8a1.1 1.1 0 0 1-.3-.8z"/><circle cx="8.2" cy="8.2" r="1.5"/>',
+  arrow: '<path d="M4.5 12h15M13.5 6l6 6-6 6"/>',
 };
 
 export function icon(name, cls = '') {
@@ -264,6 +267,19 @@ export function fmtDateTime(ts, withSeconds = true) {
   return `${date}, ${time}`;
 }
 
+/**
+ * How fresh a node is, judged against its own report interval:
+ * ['good', 'Live'] | ['warn', 'Late'] | ['crit', 'Stale']. Needs age_s,
+ * interval_s (may be null) and local.
+ */
+export function freshness(node) {
+  const expected = node.interval_s || (node.local ? 10 : 60);
+  const age = node.age_s;
+  if (age <= Math.max(expected * 2.5, expected + 10)) return ['good', 'Live'];
+  if (age <= expected * 6 + 30) return ['warn', 'Late'];
+  return ['crit', 'Stale'];
+}
+
 const BW_KHZ = { 0: 125, 1: 250, 2: 500 };
 export const bwLabel = (code) => (code in BW_KHZ ? `${BW_KHZ[code]} kHz` : `bw ${code}`);
 
@@ -362,6 +378,24 @@ export class Poller {
 // Toasts and menus
 // ---------------------------------------------------------------------------
 
+/**
+ * Keep the toast stack above an open modal dialog. Dialogs live in the
+ * browser's top layer, above any z-index, so the stack joins it as a manual
+ * popover (re-shown to land on top of a dialog opened after it).
+ */
+function raiseToasts(host) {
+  if (typeof host.showPopover !== 'function') return; // older browsers: page level only
+  try {
+    if (!host.hasAttribute('popover')) host.setAttribute('popover', 'manual');
+    const open = host.matches(':popover-open');
+    if (open && !document.querySelector('dialog[open]')) return;
+    if (open) host.hidePopover();
+    host.showPopover();
+  } catch {
+    /* not fatal: the toast still shows on the page */
+  }
+}
+
 export function toast(message, kind = 'ok', ms = 3200) {
   let host = $('#toasts');
   if (!host) {
@@ -375,9 +409,13 @@ export function toast(message, kind = 'ok', ms = 3200) {
     h('span', null, message),
   );
   host.append(el);
+  raiseToasts(host);
   setTimeout(() => {
     el.classList.add('leaving');
-    setTimeout(() => el.remove(), 250);
+    setTimeout(() => {
+      el.remove();
+      if (!host.childElementCount && host.matches?.(':popover-open')) host.hidePopover();
+    }, 250);
   }, ms);
 }
 

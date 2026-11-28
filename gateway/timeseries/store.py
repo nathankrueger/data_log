@@ -3,9 +3,12 @@ Multi-resolution time-series store on SQLite.
 
 Tables
 ------
-series(sid, key, node, name, units, retention_s, created)
+series(sid, key, node, name, units, retention_s, created, radio)
     One row per recorded sensor series. ``key`` is the sensor id
     ({node}_{class}_{reading}); ``sid`` is a compact integer used everywhere else.
+    ``node`` is the name the node published under when recorded (its alias, or
+    its radio id), ``radio`` the node's radio id - so history recorded under an
+    older name can be found and renamed (rename_series) when the name changes.
 
 raw(sid, ts, v)                            WITHOUT ROWID, PRIMARY KEY (sid, ts)
     Every sample. ts is integer milliseconds. The clustered primary key means
@@ -35,6 +38,7 @@ connections for HTTP threads. Readers never block the writer.
 from __future__ import annotations
 
 import heapq
+import itertools
 import logging
 import math
 import os
@@ -56,7 +60,9 @@ from gateway.timeseries.constants import (
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+# 1: initial. 2: series.radio (the node's radio id; before node aliases the
+# name a node published under *was* its radio id, so v1 rows get radio = node).
+SCHEMA_VERSION = 2
 
 _SCHEMA = (
     """
@@ -67,7 +73,8 @@ _SCHEMA = (
         name        TEXT    NOT NULL DEFAULT '',
         units       TEXT    NOT NULL DEFAULT '',
         retention_s INTEGER NOT NULL,
-        created     REAL    NOT NULL
+        created     REAL    NOT NULL,
+        radio       TEXT    NOT NULL DEFAULT ''
     )
     """,
     """
@@ -93,11 +100,12 @@ _SCHEMA = (
 )
 
 _UPSERT_SERIES = """
-INSERT INTO series (key, node, name, units, retention_s, created) VALUES (?, ?, ?, ?, ?, ?)
+INSERT INTO series (key, node, name, units, retention_s, created, radio) VALUES (?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (key) DO UPDATE SET
     node  = CASE WHEN excluded.node  != '' THEN excluded.node  ELSE node  END,
     name  = CASE WHEN excluded.name  != '' THEN excluded.name  ELSE name  END,
     units = CASE WHEN excluded.units != '' THEN excluded.units ELSE units END,
+    radio = CASE WHEN excluded.radio != '' THEN excluded.radio ELSE radio END,
     retention_s = excluded.retention_s
 """
 _RAW_RANGE = "SELECT ts, v FROM raw WHERE sid = ? AND ts >= ? AND ts <= ? ORDER BY ts"
@@ -124,6 +132,23 @@ ON CONFLICT (sid, tier, ts) DO UPDATE SET
     vmax = max(vmax, excluded.vmax),
     vsum = vsum + excluded.vsum
 """
+# Folds every bucket of one series into another's (rename_series). Buckets
+# of disjoint sample sets combine exactly. (The WHERE clause also resolves
+# SQLite's INSERT ... SELECT ... ON CONFLICT parsing ambiguity.)
+_FOLD_AGG = """
+INSERT INTO agg (sid, tier, ts, n, vmin, vmax, vsum)
+SELECT ?, tier, ts, n, vmin, vmax, vsum FROM agg WHERE sid = ?
+ON CONFLICT (sid, tier, ts) DO UPDATE SET
+    n    = n + excluded.n,
+    vmin = min(vmin, excluded.vmin),
+    vmax = max(vmax, excluded.vmax),
+    vsum = vsum + excluded.vsum
+"""
+_RAW_CLASHES = (
+    "SELECT s.ts FROM raw s WHERE s.sid = ? "
+    "AND EXISTS (SELECT 1 FROM raw d WHERE d.sid = ? AND d.ts = s.ts)"
+)
+_RAW_EXISTS = "SELECT 1 FROM raw WHERE sid = ? AND ts = ?"
 
 # Per-series row cap for any single read. Normal reads return ~2x the chart
 # width; this only bounds a crafted or buggy request (a 512 MB Pi must not be
@@ -229,6 +254,27 @@ def _lookup(conn: sqlite3.Connection, keys: Iterable[str]) -> dict[str, int]:
     return out
 
 
+def _has_radio_column(conn: sqlite3.Connection) -> bool:
+    return any(row[1] == "radio" for row in conn.execute("PRAGMA table_info(series)"))
+
+
+def _count_raw(conn: sqlite3.Connection, sid: int) -> int:
+    return conn.execute("SELECT count(*) FROM raw WHERE sid = ?", (sid,)).fetchone()[0]
+
+
+def _has_samples(conn: sqlite3.Connection, sid: int) -> bool:
+    """Any stored sample or rollup (raw may be pruned while buckets remain)."""
+    for table in ("raw", "agg"):
+        if conn.execute(f"SELECT 1 FROM {table} WHERE sid = ? LIMIT 1", (sid,)).fetchone():
+            return True
+    return False
+
+
+def _longer_retention(a: int, b: int) -> int:
+    """The retention that keeps more (0 = forever beats any age)."""
+    return 0 if 0 in (a, b) else max(a, b)
+
+
 def _tagged(cur: sqlite3.Cursor, idx: int) -> Iterator[tuple[int, int, float]]:
     while True:
         rows = cur.fetchmany(1024)
@@ -315,6 +361,11 @@ class TimeSeriesStore:
             with _tx(conn):
                 for stmt in _SCHEMA:
                     conn.execute(stmt)
+                if not _has_radio_column(conn):
+                    # v1 -> v2. Until node aliases, every node published under
+                    # its radio id, so that is what each existing row's node is.
+                    conn.execute("ALTER TABLE series ADD COLUMN radio TEXT NOT NULL DEFAULT ''")
+                    conn.execute("UPDATE series SET radio = node")
                 conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     def open_writer(self) -> None:
@@ -428,18 +479,22 @@ class TimeSeriesStore:
     # Series registry
     # -------------------------------------------------------------------------
 
-    def ensure_series(self, entries: Iterable[tuple[str, str, str, str, int]]) -> dict[str, int]:
-        """Upsert (key, node, name, units, retention_s) rows; return key -> sid."""
+    def ensure_series(self, entries: Iterable[tuple]) -> dict[str, int]:
+        """
+        Upsert (key, node, name, units, retention_s[, radio]) rows; return
+        key -> sid. Without a radio id the node name stands in for it.
+        """
         entries = list(entries)
         if not entries:
             return {}
         now = time.time()
+        rows = []
+        for key, node, name, units, ret, *rest in entries:
+            radio = (rest[0] if rest else "") or node
+            rows.append((key, node, name, units, int(ret), now, radio))
         with self._writer() as conn:
             with _tx(conn):
-                conn.executemany(
-                    _UPSERT_SERIES,
-                    [(k, node, name, units, int(ret), now) for k, node, name, units, ret in entries],
-                )
+                conn.executemany(_UPSERT_SERIES, rows)
             return _lookup(conn, [e[0] for e in entries])
 
     def lookup(self, keys: Iterable[str]) -> dict[str, int]:
@@ -454,13 +509,16 @@ class TimeSeriesStore:
             return []
         with self._reader() as conn:
             try:
+                # A v1 file not yet opened for writing has no radio column;
+                # its nodes published under their radio ids
+                radio = "radio" if _has_radio_column(conn) else "node"
                 rows = conn.execute(
-                    "SELECT sid, key, node, name, units, retention_s FROM series"
+                    f"SELECT sid, key, node, name, units, retention_s, {radio} FROM series"
                 ).fetchall()
             except sqlite3.OperationalError:
                 return []
             out = []
-            for sid, key, node, name, units, retention in rows:
+            for sid, key, node, name, units, retention, radio_id in rows:
                 first = conn.execute(
                     "SELECT ts FROM raw WHERE sid = ? ORDER BY ts LIMIT 1", (sid,)
                 ).fetchone()
@@ -470,6 +528,7 @@ class TimeSeriesStore:
                 out.append({
                     "id": key,
                     "node": node,
+                    "radio": radio_id or node,
                     "name": name,
                     "units": units,
                     "retention_s": retention,
@@ -560,6 +619,87 @@ class TimeSeriesStore:
             self._maybe_shrink(conn, force=True)
             self._note_size(conn)
         return sids
+
+    def rename_series(self, pairs: Iterable[tuple[str, str]], node: str, radio: str) -> dict:
+        """
+        Re-key stored history: each (old_key, new_key) pair moves old_key's
+        samples to new_key, recorded as node name `node` of radio `radio`.
+
+        If nothing is stored under new_key yet, only the registry row changes
+        (O(1): samples are keyed by sid, which stays). If new_key exists - the
+        node has been recording under its new name since it changed - the two
+        merge: the series with fewer samples is folded into the other, which
+        then takes new_key, so the cost is the smaller side. Rollup buckets of
+        disjoint samples combine exactly; a sample that lands on a millisecond
+        the other series already holds moves to a free millisecond of the
+        same second, so it stays in the same buckets.
+
+        All pairs commit in one transaction (all or nothing). Returns
+        {"renamed": n, "merged": n, "sids": {new_key: sid},
+         "redirect": {retired sid: sid that absorbed it}}.
+        """
+        renamed = merged = 0
+        sids: dict[str, int] = {}
+        redirect: dict[int, int] = {}
+        with self._writer() as conn:
+            with _tx(conn):
+                for old_key, new_key in pairs:
+                    if old_key == new_key:
+                        continue
+                    found = _lookup(conn, [old_key, new_key])
+                    old = found.get(old_key)
+                    if old is None:
+                        continue
+                    new = found.get(new_key)
+                    if new is None:
+                        conn.execute(
+                            "UPDATE series SET key = ?, node = ?, radio = ? WHERE sid = ?",
+                            (new_key, node, radio, old),
+                        )
+                        sids[new_key] = old
+                        renamed += 1
+                        continue
+                    keep, drop = (old, new) if _count_raw(conn, old) >= _count_raw(conn, new) else (new, old)
+                    # A registered but empty series (charts switched to the new
+                    # name before anything arrived) isn't a merge worth reporting
+                    combined = _has_samples(conn, drop)
+                    self._fold(conn, src=drop, dst=keep)
+                    ret = [r[0] for r in conn.execute(
+                        "SELECT retention_s FROM series WHERE sid IN (?, ?)", (old, new)
+                    )]
+                    # Free new_key (if drop holds it) before keep takes it
+                    conn.execute("DELETE FROM series WHERE sid = ?", (drop,))
+                    conn.execute(
+                        "UPDATE series SET key = ?, node = ?, radio = ?, retention_s = ? WHERE sid = ?",
+                        (new_key, node, radio, _longer_retention(*ret), keep),
+                    )
+                    sids[new_key] = keep
+                    redirect[drop] = keep
+                    renamed += 1
+                    merged += combined
+            self._note_size(conn)
+        return {"renamed": renamed, "merged": merged, "sids": sids, "redirect": redirect}
+
+    @staticmethod
+    def _fold(conn: sqlite3.Connection, src: int, dst: int) -> None:
+        """Move every sample and rollup bucket of series src into series dst."""
+        for (ts,) in conn.execute(_RAW_CLASHES, (src, dst)).fetchall():
+            second = ts - ts % 1000
+            for cand in itertools.chain(range(ts + 1, second + 1000), range(ts - 1, second - 1, -1)):
+                if (
+                    conn.execute(_RAW_EXISTS, (dst, cand)).fetchone() is None
+                    and conn.execute(_RAW_EXISTS, (src, cand)).fetchone() is None
+                ):
+                    conn.execute("UPDATE raw SET ts = ? WHERE sid = ? AND ts = ?", (cand, src, ts))
+                    break
+            else:
+                # 1000 samples of one series in one second: not something a
+                # LoRa link can produce. Refuse rather than drop or miscount.
+                raise ValueError("too many samples at the same instant to merge these series")
+        conn.execute("INSERT INTO raw (sid, ts, v) SELECT ?, ts, v FROM raw WHERE sid = ?", (dst, src))
+        conn.execute("DELETE FROM raw WHERE sid = ?", (src,))
+        conn.execute(_FOLD_AGG, (dst, src))
+        conn.execute("DELETE FROM agg WHERE sid = ?", (src,))
 
     def _maybe_shrink(self, conn: sqlite3.Connection, force: bool = False) -> None:
         """

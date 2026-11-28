@@ -16,6 +16,7 @@ need (/discover can wait for a minute) - a fixed worker pool would starve.
 Route modules (registration order matters - the command catch-alls go last):
   routes_pages.py      /  /logger  /static/*
   routes_live.py       /api/status  /api/params  /api/readings  /api/feed  /api/nodes/order
+  routes_aliases.py    /api/aliases  /api/aliases/rename   (node names)
   routes_logger.py     /api/logger/*
   routes_commands.py   /command  /discover  /gateway/*  /{cmd}  /{cmd}/{node}
 """
@@ -78,17 +79,19 @@ class WebContext:
         self.gateway_params = None
         self.collector = None
         self.logger_service = None
+        self.aliases = None  # NodeAliases (node names)
         self.node_order: list[str] = []  # UI card order, persisted as web.node_order
         self.hostname = socket.gethostname()
 
 
 def build_router(ctx: WebContext) -> Router:
-    from gateway.web import routes_commands, routes_live, routes_logger, routes_pages
+    from gateway.web import routes_aliases, routes_commands, routes_live, routes_logger, routes_pages
     from gateway.web.static_files import StaticFiles
 
     router = Router()
     routes_pages.register(router, StaticFiles(STATIC_DIR))
     routes_live.register(router, ctx)
+    routes_aliases.register(router, ctx)
     routes_logger.register(router, ctx)
     routes_commands.register(router, ctx)  # last: contains /{cmd} catch-alls
     return router
@@ -343,6 +346,9 @@ class WebServer(threading.Thread):
 
     def set_logger_service(self, service) -> None:
         self.context.logger_service = service
+
+    def set_aliases(self, aliases) -> None:
+        self.context.aliases = aliases
 
     def set_node_order(self, ids) -> None:
         if isinstance(ids, list):

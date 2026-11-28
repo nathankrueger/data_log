@@ -39,6 +39,40 @@
   min-width: 0;
 }
 .node-head .status { margin-left: auto; }
+/* Radio id beside a renamed node's name (commands still use it) */
+.node-radio {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* Rename: shows on hover (always, faintly, on touch screens) */
+.node-edit {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  margin: -4px -2px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.15s, background 0.15s, color 0.15s;
+}
+.node-edit .icon { width: 14px; height: 14px; }
+.node:hover .node-edit, .node-edit:focus-visible { opacity: 1; }
+.node-edit:hover { background: var(--surface-3); color: var(--text); }
+@media (hover: none) {
+  .node-edit { opacity: 0.6; width: 32px; height: 32px; margin: -8px -6px; }
+}
 .node-meta {
   display: flex;
   flex-wrap: wrap;

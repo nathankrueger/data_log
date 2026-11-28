@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="/static/vendor/uPlot-1.6.31.min.css">
   <link rel="stylesheet" href="/static/css/app.css">
   <link rel="stylesheet" href="/static/css/logger.css">
+  <link rel="stylesheet" href="/static/css/settings.css">
   <script>
     try { if (JSON.parse(localStorage.getItem('gw.theme')) === 'light') document.documentElement.dataset.theme = 'light'; } catch (e) {}
   </script>
@@ -29,6 +30,7 @@
       <div class="topbar-status">
         <span class="rec-pill" id="rec-pill" title="History recording is on" hidden><span class="rec-dot"></span>REC</span>
         <span class="conn" id="conn"><span class="dot"></span><span class="conn-label">Connecting…</span></span>
+        <button class="btn-icon" id="settings-btn" type="button" aria-label="Settings"></button>
         <button class="btn-icon" id="theme-btn" type="button"></button>
       </div>
     </div>

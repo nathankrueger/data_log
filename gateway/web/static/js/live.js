@@ -9,6 +9,7 @@ import {
   fmtDur,
   fmtBytes,
   fmtNum,
+  freshness,
   h,
   icon,
   initCollapsibles,
@@ -22,6 +23,7 @@ import {
   startAgeTicker,
   toast,
 } from './common.js';
+import { initSettings, openSettings } from './settings.js';
 
 const FEED_STOPS = [50, 100, 200, 500, 1000, 2000, 5000];
 const STATUS_MS = 4000;
@@ -50,17 +52,8 @@ const state = {
 
 let nodeSort = null; // sortable controller for the nodes grid
 
-// ---------------------------------------------------------------------------
-// Freshness: compare a node's silence with its own report interval
-// ---------------------------------------------------------------------------
-
-function freshness(node) {
-  const expected = node.interval_s || (node.local ? 10 : 60);
-  const age = node.age_s;
-  if (age <= Math.max(expected * 2.5, expected + 10)) return ['good', 'Live'];
-  if (age <= expected * 6 + 30) return ['warn', 'Late'];
-  return ['crit', 'Stale'];
-}
+// Freshness (live / late / stale against a node's own report interval) is
+// freshness() in common.js
 
 function signalBars(rssi) {
   if (rssi == null) return 0;
@@ -111,7 +104,7 @@ function renderTiles(s) {
   const last = remote.reduce((best, n) => (best == null || n.age_s < best.age_s ? n : best), null);
   if (last) {
     setAge($('#t-last'), last.age_s);
-    $('#t-last-sub').textContent = `from ${last.id}${last.rssi != null ? ` · ${last.rssi} dBm` : ''}`;
+    $('#t-last-sub').textContent = `from ${last.name || last.id}${last.rssi != null ? ` · ${last.rssi} dBm` : ''}`;
   } else {
     const el = $('#t-last');
     delete el.dataset.ageBase;
@@ -183,6 +176,8 @@ function renderNodes(nodes) {
 function buildNodeCard(n) {
   const card = {
     packets: n.packets,
+    name: h('span', { class: 'node-name' }),
+    radio: h('span', { class: 'node-radio', title: 'Radio id' }),
     status: h('span', { class: 'status' }),
     signal: h('span', { class: 'signal', 'data-bars': '0' }, h('i'), h('i'), h('i'), h('i')),
     rssi: h('span', { class: 'num' }),
@@ -198,7 +193,19 @@ function buildNodeCard(n) {
     h(
       'div',
       { class: 'node-head' },
-      h('span', { class: 'node-name', title: n.id }, n.id),
+      card.name,
+      card.radio,
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'node-edit',
+          title: `Rename ${n.id}`,
+          'aria-label': `Rename ${n.id}`,
+          onclick: () => openSettings({ node: n.id }),
+        },
+        icon('edit'),
+      ),
       n.local ? h('span', { class: 'badge badge-outline' }, 'gateway') : null,
       card.status,
     ),
@@ -216,6 +223,12 @@ function buildNodeCard(n) {
 }
 
 function updateNodeCard(card, n) {
+  // Shown by name; the radio id (what commands use) beside it when renamed
+  const name = n.name || n.id;
+  if (card.name.textContent !== name) card.name.textContent = name;
+  card.name.title = n.alias ? `${n.alias} (radio id ${n.id})` : n.id;
+  card.radio.textContent = n.alias ? n.id : '';
+  card.radio.hidden = !n.alias;
   const [level, label] = freshness(n);
   card.status.className = `status status-${level}`;
   card.status.textContent = label;
@@ -299,7 +312,7 @@ function feedRow(r, fresh) {
     'tr',
     { class: fresh ? 'fresh' : null },
     h('td', { class: 'time', title: new Date(r.t * 1000).toLocaleString() }, ...feedTime(r.t, state.feed.dated)),
-    h('td', { class: 'feed-node' }, r.node),
+    h('td', { class: 'feed-node', title: r.radio && r.radio !== r.node ? `Radio id ${r.radio}` : null }, r.node),
     h('td', { title: r.id }, r.name),
     h('td', { class: 'value' }, fmtNum(r.value), r.units ? h('small', null, r.units) : null),
     h('td', { class: 'hide-sm' }, h('span', { class: `src ${r.src}` }, r.src === 'lora' ? 'LoRa' : 'local')),
@@ -346,10 +359,15 @@ function trimFeed() {
 
 function matchesFilter(r) {
   const f = state.feed;
-  if (f.nodes.size && !f.nodes.has(r.node)) return false;
+  if (f.nodes.size && !f.nodes.has(r.radio ?? r.node)) return false;
   if (!f.filter) return true;
   const q = f.filter.toLowerCase();
-  return r.node.toLowerCase().includes(q) || r.name.toLowerCase().includes(q) || r.id.includes(q);
+  return (
+    r.node.toLowerCase().includes(q) ||
+    (r.radio ?? '').toLowerCase().includes(q) ||
+    r.name.toLowerCase().includes(q) ||
+    r.id.includes(q)
+  );
 }
 
 function applyFilter() {
@@ -384,20 +402,22 @@ function updateFeedChrome() {
 function renderChips(nodes) {
   const host = $('#feed-chips');
   const ids = nodes.map((n) => n.id);
-  const key = ids.join('\n');
+  // Chips filter by radio id but are labelled by name (relabelled on rename)
+  const key = nodes.map((n) => `${n.id}\t${n.name || n.id}`).join('\n');
   if (host.dataset.key === key) {
     for (const chip of host.children) chip.setAttribute('aria-pressed', String(state.feed.nodes.has(chip.dataset.node)));
     return;
   }
   host.dataset.key = key;
   host.replaceChildren(
-    ...ids.map((id) =>
+    ...nodes.map(({ id, name }) =>
       h(
         'button',
         {
           type: 'button',
           class: 'chip',
           'data-node': id,
+          title: name && name !== id ? `Radio id ${id}` : null,
           'aria-pressed': state.feed.nodes.has(id),
           onclick: () => {
             const set = state.feed.nodes;
@@ -408,7 +428,7 @@ function renderChips(nodes) {
             applyFilter();
           },
         },
-        id,
+        name || id,
       ),
     ),
   );
@@ -625,6 +645,8 @@ const statusPoller = new Poller(pollStatus, STATUS_MS);
 const feedPoller = new Poller(pollFeed, FEED_MS);
 
 initTheme();
+// A rename changes names on node cards, chips and new feed rows: refresh now
+initSettings({ onChange: () => statusPoller.now() });
 $('#nodes-empty-icon').append(icon('antenna'));
 initFeedControls();
 initCollapsibles((card, open) => {

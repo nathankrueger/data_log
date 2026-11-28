@@ -118,8 +118,9 @@ FEED_SIZE_MIN = 10
 FEED_SIZE_MAX = 5000
 
 # Field order of the tuples kept in the live feed (tuples, not dicts: ~3x less
-# memory per entry, and strings are shared with the series catalog)
-_FEED_FIELDS = ("seq", "t", "node", "id", "name", "units", "value", "src", "rssi")
+# memory per entry, and strings are shared with the series catalog). "node"
+# is the name the reading was published under, "radio" the node's radio id.
+_FEED_FIELDS = ("seq", "t", "node", "id", "name", "units", "value", "src", "rssi", "radio")
 
 # Readings closer together than this are treated as one transmission burst
 # (large payloads span several LoRa packets) when estimating report intervals
@@ -161,6 +162,10 @@ class SensorDataCollector:
       - a catalog of every series seen since boot with its latest value
     and an optional listener (the history recorder) that receives every batch.
     With no listener attached that hook costs a single None check.
+
+    Nodes are keyed by radio id. Readings are published under the node's
+    *name*: its alias if it has one (see gateway/aliases.py), else the radio
+    id. The name is what series ids, display names and tags are made from.
     """
 
     def __init__(
@@ -195,6 +200,9 @@ class SensorDataCollector:
         self._epoch = int(time.time() * 1000)  # lets UI clients detect a restart
         self._nodes: dict[str, dict] = {}
         self._series: dict[str, dict] = {}
+
+        # radio id -> published name; replaced wholesale (atomic reference swap)
+        self._aliases: dict[str, str] = {}
 
         # Optional consumer of every batch: fn(datapoints, receive_time)
         self._listener: Callable[[list[dict], float], None] | None = None
@@ -275,13 +283,17 @@ class SensorDataCollector:
         """
         receive_time = time.time()
         datapoints = []
+        # Published name: the node's alias, else its radio id
+        name = self._aliases.get(node_id, node_id)
 
         for reading in readings:
-            sensor_id = make_sensor_id(node_id, reading.sensor_class, reading.name)
+            sensor_id = make_sensor_id(name, reading.sensor_class, reading.name)
 
-            # Build display name: "NodeId SensorClass ReadingName"
-            # e.g., "Patio BME280 Temperature"
-            display_name = f"{node_id} {reading.name}"
+            # Display name: "{name} {reading}", e.g. "Patio Temperature"
+            display_name = f"{name} {reading.name}"
+            tags = [name, reading.sensor_class.lower(), "local" if is_local else "lora"]
+            if name != node_id:
+                tags.append(node_id)  # still findable by radio id on the dashboard
 
             datapoints.append({
                 "id": sensor_id,
@@ -290,7 +302,7 @@ class SensorDataCollector:
                 "value": reading.value,
                 "timestamp": reading.timestamp,
                 "category": "Local Sensors" if is_local else "Remote Sensors",
-                "tags": [node_id, reading.sensor_class.lower(), "local" if is_local else "lora"],
+                "tags": tags,
             })
 
         if not datapoints:
@@ -298,7 +310,7 @@ class SensorDataCollector:
 
         try:
             self._update_live_state(
-                node_id, readings, datapoints, is_local, rssi, receive_time, measured
+                node_id, name, readings, datapoints, is_local, rssi, receive_time, measured
             )
         except Exception as e:  # noqa: BLE001 - UI bookkeeping must never block posting
             logger.error(f"Live state update failed: {e}")
@@ -346,6 +358,7 @@ class SensorDataCollector:
     def _update_live_state(
         self,
         node_id: str,
+        name: str,
         readings: list[SensorReading],
         datapoints: list[dict],
         is_local: bool,
@@ -356,6 +369,14 @@ class SensorDataCollector:
         """O(len(readings)): node stats, series catalog and feed entries."""
         src = "local" if is_local else "lora"
         with self._live_lock:
+            current = self._aliases.get(node_id, node_id)
+            if current != name:
+                # Renamed while this batch was being built: file it under the
+                # new name, or the old series would linger beside the new one
+                name = current
+                sids = [make_sensor_id(name, r.sensor_class, r.name) for r in readings]
+            else:
+                sids = [dp["id"] for dp in datapoints]
             node = self._nodes.get(node_id)
             if node is None:
                 if len(self._nodes) >= MAX_NODES:
@@ -382,15 +403,16 @@ class SensorDataCollector:
                 if rssi is not None:
                     node["rssi"] = rssi
 
-            for dp, reading in zip(datapoints, readings):
-                sid = dp["id"]
+            for sid, reading in zip(sids, readings):
                 series = self._series.get(sid)
                 if series is None:
                     if len(self._series) >= MAX_SERIES:
                         _evict_oldest(self._series, "ts")
                     series = self._series[sid] = {
                         "id": sid,
-                        "node": node_id,
+                        "node": name,
+                        "radio": node_id,
+                        "cls": reading.sensor_class,
                         "name": reading.name,
                         "units": reading.units,
                         "local": is_local,
@@ -412,11 +434,40 @@ class SensorDataCollector:
                 self._feed.append((
                     self._feed_seq, ts, series["node"], series["id"], series["name"],
                     series["units"], reading.value, src, None if measured else rssi,
+                    series["radio"],
                 ))
 
     def set_listener(self, listener: Callable[[list[dict], float], None] | None) -> None:
         """Attach (or detach with None) a consumer that receives every batch."""
         self._listener = listener
+
+    def set_aliases(self, aliases: dict[str, str]) -> None:
+        """
+        Publish nodes under new names (radio id -> alias) from now on.
+
+        Live series of renamed nodes are re-keyed in place, keeping their
+        latest value and report interval, so the UI never shows a node's old
+        and new series side by side. Feed entries keep the name they had.
+        """
+        aliases = dict(aliases)
+        with self._live_lock:
+            self._aliases = aliases
+            # Rebuilt in one pass, so nodes swapping names can't overwrite
+            # each other's entries midway (rare user action; n <= MAX_SERIES)
+            rekeyed: dict[str, dict] = {}
+            for s in self._series.values():
+                name = aliases.get(s["radio"], s["radio"])
+                if s["node"] != name:
+                    s["node"] = name
+                    s["id"] = make_sensor_id(name, s["cls"], s["name"])
+                other = rekeyed.get(s["id"])
+                if other is None or other["ts"] <= s["ts"]:
+                    rekeyed[s["id"]] = s
+            self._series = rekeyed
+
+    def name_of(self, node_id: str) -> str:
+        """The name a node's readings are published under."""
+        return self._aliases.get(node_id, node_id)
 
     def get_feed(self, after: int = 0, epoch: int | None = None) -> dict:
         """
@@ -477,9 +528,10 @@ class SensorDataCollector:
         """Per-node stats with each node's latest readings."""
         now = time.time() if now is None else now
         with self._live_lock:
+            aliases = self._aliases
             by_node: dict[str, list[dict]] = {}
             for s in self._series.values():
-                by_node.setdefault(s["node"], []).append({
+                by_node.setdefault(s["radio"], []).append({
                     "id": s["id"],
                     "name": s["name"],
                     "units": s["units"],
@@ -490,6 +542,8 @@ class SensorDataCollector:
             for n in self._nodes.values():
                 nodes.append({
                     "id": n["id"],
+                    "name": aliases.get(n["id"], n["id"]),
+                    "alias": aliases.get(n["id"]),
                     "local": n["local"],
                     "age_s": now - n["last_seen"],
                     "last_seen": n["last_seen"],
@@ -499,7 +553,7 @@ class SensorDataCollector:
                     "interval_s": n["interval"],
                     "readings": by_node.get(n["id"], []),
                 })
-        nodes.sort(key=lambda n: (not n["local"], n["id"].lower()))
+        nodes.sort(key=lambda n: (not n["local"], n["name"].lower(), n["id"]))
         return nodes
 
     def get_series_catalog(self) -> list[dict]:
@@ -509,6 +563,7 @@ class SensorDataCollector:
                 {
                     "id": s["id"],
                     "node": s["node"],
+                    "radio": s["radio"],
                     "name": s["name"],
                     "units": s["units"],
                     "local": s["local"],

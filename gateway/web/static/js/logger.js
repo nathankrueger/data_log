@@ -27,6 +27,7 @@ import {
   toast,
 } from './common.js';
 import { buildData, seriesColor, TimeChart, TIER_LABEL } from './chart.js';
+import { initSettings } from './settings.js';
 
 const RANGES = [
   ['15m', 900],
@@ -892,7 +893,7 @@ function renderPicker() {
   const now = S.logger.now;
 
   const items = [...S.catalog.values()].filter(
-    (c) => !q || `${c.node} ${c.name} ${c.units} ${c.id}`.toLowerCase().includes(q),
+    (c) => !q || `${c.node} ${c.radio || ''} ${c.name} ${c.units} ${c.id}`.toLowerCase().includes(q),
   );
   const out = [];
   if (!items.length) {
@@ -909,7 +910,15 @@ function renderPicker() {
     const node = c.node || '—';
     if (node !== group) {
       group = node;
-      out.push(h('div', { class: 'picker-group' }, node, c.local ? h('span', { class: 'badge' }, 'gateway') : null));
+      out.push(
+        h(
+          'div',
+          { class: 'picker-group' },
+          node,
+          c.radio && c.radio !== c.node ? h('span', { class: 'picker-radio', title: 'Radio id' }, c.radio) : null,
+          c.local ? h('span', { class: 'badge' }, 'gateway') : null,
+        ),
+      );
     }
     const sel = ED.selected.includes(c.id);
     const mismatch = !sel && units != null && c.units !== units;
@@ -1126,7 +1135,7 @@ function renderStorage(st) {
               h(
                 'tr',
                 null,
-                h('td', null, h('div', { class: 'name' }, s.name || s.id), h('div', { class: 'sub' }, s.node ? `${s.node} · ${s.id}` : s.id)),
+                h('td', null, h('div', { class: 'name' }, s.name || s.id), h('div', { class: 'sub' }, storageSource(s))),
                 h('td', null, s.units || '—'),
                 h('td', null, fmtKeep(s.retention_s)),
                 h('td', { class: 'num' }, s.first_ts != null ? `${fmtDur(now - s.first_ts)}` : 'empty', s.recording ? h('div', { class: 'sub' }, 'recording') : null),
@@ -1151,6 +1160,13 @@ function renderStorage(st) {
     scrollFade(scroller);
   }
   $('#sd-body').replaceChildren(summary, table, h('div', { class: 'storage-path' }, st.path));
+}
+
+/** "Patio (ab01-7) · patio_bme280_temperature": the name it was recorded under, its radio id if different. */
+function storageSource(s) {
+  if (!s.node) return s.id;
+  const radio = s.radio && s.radio !== s.node ? ` (${s.radio})` : '';
+  return `${s.node}${radio} · ${s.id}`;
 }
 
 async function purgeSeries(s) {
@@ -1360,6 +1376,16 @@ window.addEventListener('themechange', () => {
 });
 
 initTheme();
+initSettings({
+  onChange: async () => {
+    try {
+      await loadState();
+    } finally {
+      refreshAll(true);
+      if ($('#storage-dialog').open) openStorage();
+    }
+  },
+});
 initToolbar();
 initRangeDialog();
 initEditor();

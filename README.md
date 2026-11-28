@@ -25,6 +25,7 @@ The gateway serves a browser UI on its command port (default `http://<gateway>:5
 
 - **Live**: every node heard (signal, last heard, report interval, latest values), a scrollable sensor feed whose length you set from the page, and the gateway's radio and command parameters.
 - **Logger** (`/logger`): opt-in history recorded on the gateway itself. Build charts from series that share units and choose how long each chart keeps data. Then switch recording on; the gateway logs in the background whether or not a browser is open. Charts stay fast over weeks of data because they read pre-computed 1 min / 5 min / 30 min / 3 h rollups. Each chart can be exported as CSV, and so can everything at once.
+- **Settings** (the gear in the top bar) → **Node names**: give a node a friendly name ("ab01-7" → "Patio"). Its readings are then published under that name to the dashboard, the live view and the gateway's history; commands still use the radio id. Charts follow the new name at once. If the gateway already holds history under the old name, a **Rename** button moves it to the new one.
 
 With recording off, the logger loads nothing and costs nothing. To preview the UI with synthetic nodes and no hardware:
 
@@ -44,6 +45,7 @@ Key settings:
 - `node_id`: Unique identifier for this device
 - `sensors`: List of sensor classes to read
 - `dashboard_url`: Gateway's target dashboard URL (e.g., `http://192.168.1.100:5000`)
+- `node_aliases`: Names nodes publish under, e.g. `{"ab01-7": "Patio"}` (edit from the web UI's Settings)
 - `lora`: Radio frequency, pins, etc.
 
 ## Running

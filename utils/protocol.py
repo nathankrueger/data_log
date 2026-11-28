@@ -40,7 +40,18 @@ def make_sensor_id(node_id: str, sensor_class: str, reading_name: str) -> str:
         Unique sensor ID string
     """
     parts = [node_id, sensor_class, reading_name]
-    return "_".join(p.lower().replace(" ", "_").replace("-", "_") for p in parts)
+    return "_".join(sensor_id_part(p) for p in parts)
+
+
+def sensor_id_part(text: str) -> str:
+    """
+    One component of a sensor ID, normalized the way make_sensor_id() does it.
+
+    Two node names with the same part (e.g. "Back patio" and "back-patio")
+    produce identical sensor IDs, so this is also what decides whether two
+    names collide.
+    """
+    return text.lower().replace(" ", "_").replace("-", "_")
 
 
 def parse_sensor_id(sensor_id: str) -> tuple[str, str, str] | None:

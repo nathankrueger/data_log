@@ -62,7 +62,10 @@ class Recorder(threading.Thread):
         # series key -> sid; replaced wholesale (atomic reference swap)
         self._map: dict[str, int] = {}
 
-        self._lock = threading.Lock()  # guards _pending / _inflight
+        # Guards _pending / _inflight, and ingest's key -> sid lookups: rename()
+        # retires sids, and a sample must never be buffered under one after
+        # its rename (SQLite may hand the number to a new series later).
+        self._lock = threading.Lock()
         self._pending: list[tuple[int, int, float]] = []
         self._inflight: list[tuple[int, int, float]] = []
 
@@ -109,25 +112,26 @@ class Recorder(threading.Thread):
 
     def ingest(self, datapoints: list[dict], receive_time: float) -> None:
         """Collector listener: buffer numeric samples of recorded series."""
-        m = self._map
-        if not m:
+        if not self._map:
             return
         ts = int(receive_time * 1000)
-        rows = []
+        values = []
         for dp in datapoints:
-            sid = m.get(dp["id"])
-            if sid is None:
-                continue
             v = dp["value"]
             if isinstance(v, bool) or not isinstance(v, (int, float)):
                 continue
             v = float(v)
             if not math.isfinite(v):
                 continue
-            rows.append((sid, ts, v))
-        if not rows:
+            values.append((dp["id"], v))
+        if not values:
             return
         with self._lock:
+            # Look keys up under the lock: see rename()
+            m = self._map
+            rows = [(m[key], ts, v) for key, v in values if key in m]
+            if not rows:
+                return
             self._pending.extend(rows)
             overflow = len(self._pending) - MAX_PENDING
             if overflow > 0:
@@ -307,6 +311,39 @@ class Recorder(threading.Thread):
                 else:
                     self._pending = [r for r in self._pending if r[0] not in sids]
         return sorted(sids)
+
+    def rename(self, pairs: list[tuple[str, str]], node: str, radio: str) -> dict:
+        """
+        Re-key stored series (store.rename_series) while recording.
+
+        Runs under the work lock, so no flush is mid-write (and nothing is in
+        flight). Merging changes what is on disk under the surviving sid, so
+        the accumulators of every sid involved are dropped: the next sample
+        resumes its bucket from disk instead of overwriting the merged one.
+        Buffered samples of a merged-away sid move to the sid that absorbed
+        it, and the key map is updated in the same step (under the buffer
+        lock ingest looks keys up with), so no sample can be buffered under a
+        retired sid afterwards.
+        """
+        with self._work_lock:
+            result = self._store.rename_series(pairs, node, radio)
+            redirect = result["redirect"]
+            touched = set(redirect) | set(result["sids"].values())
+            for key in [k for k in self._acc if k[0] in touched]:
+                del self._acc[key]
+                self._high.pop(key, None)
+            with self._lock:
+                mapping = dict(self._map)
+                for old_key, new_key in pairs:
+                    if old_key in mapping or new_key in mapping:
+                        mapping.pop(old_key, None)
+                        sid = result["sids"].get(new_key)
+                        if sid is not None:
+                            mapping[new_key] = sid
+                self._map = mapping
+                if redirect:
+                    self._pending = [(redirect.get(s, s), t, v) for s, t, v in self._pending]
+        return result
 
     def _drop_stale_accumulators(self) -> None:
         live = set(self._map.values())

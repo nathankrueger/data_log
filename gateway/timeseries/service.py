@@ -32,6 +32,7 @@ import time
 from pathlib import Path
 from typing import Iterator
 
+from gateway.aliases import name_key, rekey
 from gateway.timeseries.constants import (
     MAX_CHARTS,
     MAX_SERIES_PER_CHART,
@@ -75,6 +76,12 @@ def _hex_color(value) -> str | None:
     if isinstance(value, str) and _HEX_COLOR.fullmatch(value.lower()):
         return value.lower()
     return None
+
+
+def _radio(meta: dict) -> str:
+    """A series' radio id. Metadata saved before node aliases has none: back
+    then a node published under its radio id, so the node name is it."""
+    return str(meta.get("radio") or meta.get("node") or "")
 
 
 def _age_rank(max_age_s: int) -> float:
@@ -387,7 +394,7 @@ class LoggerService:
         entries = []
         for key, ret in retention.items():
             m = meta.get(key, {})
-            entries.append((key, m.get("node", ""), m.get("name", ""), m.get("units", ""), ret))
+            entries.append((key, m.get("node", ""), m.get("name", ""), m.get("units", ""), ret, _radio(m)))
         sids = self._get_store().ensure_series(entries)
         self._recorder.set_series(sids)
 
@@ -403,6 +410,7 @@ class LoggerService:
                 out[key] = {
                     "id": key,
                     "node": m.get("node", ""),
+                    "radio": _radio(m),
                     "name": m.get("name", key),
                     "units": m.get("units", ""),
                     "local": m.get("local", False),
@@ -582,6 +590,7 @@ class LoggerService:
             c = catalog[sid]
             self._cfg["series_meta"][sid] = {
                 "node": c.get("node", ""),
+                "radio": _radio(c),
                 "name": c.get("name", sid),
                 "units": c.get("units", ""),
                 "local": bool(c.get("local", False)),
@@ -660,6 +669,166 @@ class LoggerService:
         meta = self._cfg["series_meta"]
         for key in [k for k in meta if k not in used]:
             del meta[key]
+
+    # -------------------------------------------------------------------------
+    # Node names (gateway/aliases.py)
+    # -------------------------------------------------------------------------
+
+    def _remap_charts(self, radio: str, name: str) -> bool:
+        """
+        Point every chart series of node `radio` at the id it has when the
+        node is named `name`. Returns True if anything changed (the caller
+        commits). A chart already holding the new id drops the old entry.
+        """
+        meta = self._cfg["series_meta"]
+        changed = False
+        for chart in self._cfg["charts"]:
+            series = []
+            ids = {s["id"] for s in chart["series"]}
+            for s in chart["series"]:
+                key = s["id"]
+                m = meta.get(key)
+                if not m or _radio(m) != radio:
+                    series.append(s)
+                    continue
+                new_key = rekey(key, m.get("node", ""), name) or key
+                if new_key == key:
+                    if m.get("node") != name:  # same ids, new display name
+                        meta[key] = {**m, "node": name, "radio": radio}
+                        changed = True
+                    series.append(s)
+                    continue
+                changed = True
+                meta.setdefault(new_key, {**m})
+                meta[new_key].update(node=name, radio=radio)
+                if new_key not in ids:
+                    series.append({**s, "id": new_key})
+                    ids.add(new_key)
+            chart["series"] = series
+        return changed
+
+    def follow_node(self, radio: str, name: str) -> bool:
+        """
+        Node `radio` now publishes as `name`. Its charts switch to its new
+        series ids at once, so recording carries on under the new name
+        (history stored under the old one stays there until renamed).
+        """
+        with self._lock:
+            if not self._remap_charts(radio, name):
+                return False
+            self._commit_charts()
+            return True
+
+    def follow_names(self, name_of) -> bool:
+        """
+        Point every chart at the ids its nodes publish under now (name_of:
+        radio id -> name). Run at start-up, so charts catch up with a
+        hand-edited alias table or a rename interrupted by a restart.
+        """
+        with self._lock:
+            radios = {_radio(m) for m in self._cfg["series_meta"].values()}
+            changed = False
+            for radio in sorted(r for r in radios if r):
+                changed = self._remap_charts(radio, name_of(radio)) or changed
+            if changed:
+                self._commit_charts()
+            return changed
+
+    def _stored_rows(self) -> list[dict]:
+        store = self._get_store()
+        if not store.exists():
+            return []
+        try:
+            return store.list_series()
+        except Exception as e:
+            self._note_read_error(e)
+            raise
+
+    def stored_radios(self) -> set[str]:
+        """Radio ids of every node with stored samples."""
+        return {r["radio"] for r in self._stored_rows() if r["first_ts"] is not None and r["radio"]}
+
+    def history_overview(self, name_of) -> dict:
+        """
+        Stored history by node, for the node-names settings. Returns
+        {"radios": every radio id with stored samples,
+         "stale": {radio: [groups of its series stored under a name other
+                  than name_of(radio), the one it publishes as now]}}.
+        A group is blocked if renaming it would merge into another node's
+        history (two nodes' samples in one series).
+        """
+        rows = self._stored_rows()
+        by_key = {r["id"]: r for r in rows}
+        radios: set[str] = set()
+        groups: dict[tuple[str, str], dict] = {}
+        for r in rows:
+            radio = r["radio"]
+            if r["first_ts"] is None or not radio:
+                continue  # nothing stored
+            radios.add(radio)
+            current = name_of(radio)
+            if name_key(r["node"]) == name_key(current):
+                continue
+            g = groups.get((radio, r["node"]))
+            if g is None:
+                g = groups[(radio, r["node"])] = {
+                    "name": r["node"],
+                    "series": 0,
+                    "first_ts": r["first_ts"],
+                    "last_ts": r["last_ts"],
+                    "blocked": None,
+                }
+            g["series"] += 1
+            g["first_ts"] = min(g["first_ts"], r["first_ts"])
+            g["last_ts"] = max(g["last_ts"], r["last_ts"])
+            target = by_key.get(rekey(r["id"], r["node"], current) or "")
+            if target and target["first_ts"] is not None and target["radio"] != radio:
+                g["blocked"] = f"“{current}” already holds history from node {target['radio']}"
+        stale: dict[str, list[dict]] = {}
+        for (radio, _), g in sorted(groups.items(), key=lambda kv: -kv[1]["last_ts"]):
+            stale.setdefault(radio, []).append(g)
+        return {"radios": radios, "stale": stale}
+
+    def rename_history(self, radio: str, from_name: str, to_name: str) -> dict:
+        """
+        Move the history node `radio` recorded as `from_name` to the series
+        ids it publishes under as `to_name`, merging into whatever it has
+        recorded under them since. Charts follow. Refused (ValueError) if a
+        target id holds another node's samples.
+        """
+        with self._lock:
+            rows = self._stored_rows()
+            by_key = {r["id"]: r for r in rows}
+            pairs = []
+            for r in rows:
+                if r["radio"] != radio or name_key(r["node"]) != name_key(from_name):
+                    continue
+                new_key = rekey(r["id"], r["node"], to_name)
+                if new_key is None or new_key == r["id"]:
+                    continue
+                target = by_key.get(new_key)
+                if target and target["first_ts"] is not None and target["radio"] != radio:
+                    raise ValueError(
+                        f"“{to_name}” already holds history from node {target['radio']} "
+                        f"({target['name'] or new_key}). Clear it in Storage first."
+                    )
+                pairs.append((r["id"], new_key))
+            result = {"series": 0, "merged": 0}
+            if pairs:
+                rec = self._recorder
+                store = self._get_store()
+                try:
+                    if rec is not None:
+                        done = rec.rename(pairs, to_name, radio)
+                    else:
+                        done = store.rename_series(pairs, to_name, radio)
+                except Exception as e:
+                    self._note_read_error(e)
+                    raise
+                result = {"series": done["renamed"], "merged": done["merged"]}
+            if self._remap_charts(radio, to_name) or pairs:
+                self._commit_charts()
+            return result
 
     # -------------------------------------------------------------------------
     # Data

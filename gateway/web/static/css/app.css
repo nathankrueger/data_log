@@ -734,6 +734,17 @@ a.tile:hover { text-decoration: none; border-color: var(--border-strong); }
   pointer-events: none;
   width: min(92vw, 440px);
 }
+/* In the top layer (above an open dialog): undo the popover defaults */
+.toasts[popover] {
+  inset: auto auto max(20px, env(safe-area-inset-bottom)) 50%;
+  height: auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  overflow: visible;
+}
 .toast {
   pointer-events: auto;
   display: flex;
@@ -794,6 +805,19 @@ dialog.modal::backdrop { background: rgba(10, 10, 8, 0.45); backdrop-filter: blu
 .field-label { font-size: 12.5px; font-weight: 600; color: var(--text-2); display: flex; align-items: baseline; gap: 8px; }
 .field-hint { font-size: 12px; color: var(--text-3); }
 .field-error { font-size: 12.5px; color: var(--crit-text); }
+
+.spinner {
+  display: inline-block;
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  opacity: 0.8;
+  animation: spin 0.7s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
 
 .menu-wrap { position: relative; }
 .menu {

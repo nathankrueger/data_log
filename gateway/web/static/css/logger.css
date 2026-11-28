@@ -323,3 +323,6 @@
   .toolbar .seg button { flex: 1; padding: 0 6px; }
   .toolbar .btn-primary { margin-left: auto; }
 }
+
+/* Radio id of a renamed node, in the series picker's group headers */
+.picker-radio { font-family: var(--mono); font-weight: 500; color: var(--text-3); opacity: 0.85; }

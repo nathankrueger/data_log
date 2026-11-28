@@ -8,6 +8,7 @@
   <link rel="icon" href="/static/img/favicon.jpg" type="image/jpeg">
   <link rel="stylesheet" href="/static/css/app.css">
   <link rel="stylesheet" href="/static/css/live.css">
+  <link rel="stylesheet" href="/static/css/settings.css">
   <script>
     try { if (JSON.parse(localStorage.getItem('gw.theme')) === 'light') document.documentElement.dataset.theme = 'light'; } catch (e) {}
   </script>
@@ -27,6 +28,7 @@
       <div class="topbar-status">
         <a class="rec-pill" id="rec-pill" href="/logger" title="History recording is on" hidden><span class="rec-dot"></span>REC</a>
         <span class="conn" id="conn"><span class="dot"></span><span class="conn-label">Connecting…</span></span>
+        <button class="btn-icon" id="settings-btn" type="button" aria-label="Settings"></button>
         <button class="btn-icon" id="theme-btn" type="button"></button>
       </div>
     </div>
