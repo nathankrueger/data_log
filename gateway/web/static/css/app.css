@@ -2,8 +2,9 @@
  * Gateway UI - shared styles.
  *
  * Tokens follow a validated chart palette (categorical slots pass CVD and
- * normal-vision separation in both modes). Light is the base; dark is applied
- * by the OS setting unless the user pinned a theme (html[data-theme]).
+ * normal-vision separation in both modes). Light is the base palette; the
+ * pages ship as html[data-theme="dark"] (the default) and the theme button
+ * switches it to "light".
  */
 
 :root {
@@ -59,47 +60,6 @@
   --radius-md: 10px;
   --radius-sm: 8px;
   --gutter: 16px;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    color-scheme: dark;
-    --page: #0d0d0d;
-    --surface: #1a1a19;
-    --surface-2: #222220;
-    --surface-3: #2c2c2a;
-    --raised: #242422;
-    --border: rgba(255, 255, 255, 0.08);
-    --border-strong: rgba(255, 255, 255, 0.16);
-    --text: #f0efec;
-    --text-2: #c3c2b7;
-    --text-3: #898781;
-    --grid: #2c2c2a;
-    --axis: #383835;
-    --accent: #3987e5;
-    --accent-hover: #5598e7;
-    --accent-ink: #ffffff;
-    --accent-soft: rgba(57, 135, 229, 0.16);
-    --focus: rgba(57, 135, 229, 0.45);
-    --good-text: #0ca30c;
-    --warn-text: #fab219;
-    --crit-text: #e66767;
-    --crit-soft: rgba(208, 59, 59, 0.16);
-    --series-1: #3987e5;
-    --series-2: #d95926;
-    --series-3: #199e70;
-    --series-4: #c98500;
-    --series-5: #d55181;
-    --series-6: #0ca30c;
-    --series-7: #9085e9;
-    --series-8: #e66767;
-    --scroll-thumb: rgba(255, 255, 255, 0.16);
-    --scroll-thumb-hover: rgba(255, 255, 255, 0.3);
-    --shadow-sm: none;
-    --shadow: 0 1px 0 rgba(255, 255, 255, 0.03) inset;
-    --shadow-pop: 0 16px 48px -8px rgba(0, 0, 0, 0.7), 0 0 0 1px rgba(255, 255, 255, 0.06);
-    --flash: rgba(57, 135, 229, 0.18);
-  }
 }
 
 :root[data-theme="dark"] {

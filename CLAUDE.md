@@ -230,6 +230,7 @@ One in-process `ThreadingHTTPServer` (HTTP/1.1 keep-alive, thread per connection
 - Feed: `SensorDataCollector` keeps a bounded deque of tuples with contiguous sequence numbers; `GET /api/readings?after=SEQ&epoch=E` returns only new entries. Size is set from the UI (`PUT /api/feed`), persisted as `web.feed_size`. A collapsed feed card isn't polled; its badge uses `feed.count` from `/api/status`. The time column shows dates only while a visible row is from before today (rollover or quiet nodes), re-checked every poll so midnight flips it.
 - UI JS: build DOM with `h()` from `js/common.js` (text is never parsed as HTML — node/sensor names come off the radio).
 - UI conventions in `js/common.js`: every scroll region gets edge fades (`.scroll` / `[data-fade-axis]` via `initScrollFades()`, or `scrollFade(el)` for regions built later; set `data-fade-sticky` for sticky headers; keep borders/backgrounds on a wrapper, not the masked scroller). Reorderable cards use `sortable()` + `dragHandle()` (items need `data-id`; renders must not reorder the DOM while `.active`). A drag gesture must always end: listeners live on `window`, a mouse move with no button down ends a missed release, blur/hidden cancels, and cleanup has a timeout fallback. `sortable(..., {rows: N})` is the row layout used by charts. Items flow N to a row, `data-new-row` starts a row, and `applyFlow()` marks a chart alone in its row `.wide` (it spans the grid). Drop zones are measured from the dragged card's center, not the pointer. A clear move up or down (`NEW_ROW_TRAVEL`, about 100 px for a full chart) into the band above or below a row gives the item its own row. Anything else places it beside a card in that row, so a sideways drag only reorders. `move()` (arrow keys, menu) swaps slots with a neighbour. Collapsible cards are `<details data-collapse-key>` via `initCollapsibles()`. Chart cards instead use a chevron button with per-browser `chart.<id>.collapsed`, and nothing is fetched while a chart is collapsed. `showMenu()` items may be checkboxes (`checked` + `onToggle`, the menu stays open). Node card order persists as `web.node_order`. Chart order, row starts (`new_row`) and `auto_range` persist in `logger.json`.
+- Theme: dark by default (each page ships `<html data-theme="dark">`); the theme button toggles dark/light and saves `gw.theme`. There is no "follow the OS" state: in a 3-state cycle one click is always a visual no-op.
 - Preview without hardware: `python scripts/web_demo.py [--backfill-hours 72]` → http://localhost:5002/
 
 ### History Logger (`gateway/timeseries/`)
@@ -267,6 +268,7 @@ Opt-in, for watching battery loggers away from home (at home the Pi 5 dashboard 
   - **Recovery mode:** any exception in the transceiver loop puts it into recovery mode. Recovery mode rebuilds the radio stack in place every 3 s until it works (`RFM9xRadio.reconnect()`, e.g. FT232H unplug/replug), then retunes to N2G. The web UI and logger stay up meanwhile, and the heartbeat keeps beating.
   - **Restart:** the main loop checks transceiver liveness and its heartbeat (120 s). If either fails, it exits with code 1, and systemd or `scripts/launch_gateway_server.sh` restarts the gateway. The launch script supervises itself when it isn't running under systemd.
   - **Boot:** a radio that fails at boot also exits 1, unless `lora.required` is false.
+- **Shutdown (Ctrl+C / SIGTERM) is bounded and quick:** every stop joins with a timeout, and the transceiver's waits (recovery-mode pause, discovery sweep) end on its stop event. A second Ctrl+C during shutdown force-quits with exit 130 (no traceback); a second SIGTERM is ignored so the final history flush finishes. A Ctrl+C during startup exits 130 quietly.
 - **Timers use `time.monotonic()`** (command retries, ACK waits, response TTLs, discovery). Wall-clock time is only for data timestamps. History pruning is held for 24 h after a forward wall-clock jump, so a bogus clock can't wipe history.
 - **Exactly one recorder may write** the history DB: `TimeSeriesStore.set_owner()` fences out a recorder that outlived its stop; reader connections are never re-pooled across a writer close/quarantine.
 - **Config files are written durably** (fsync + rename + dir fsync) with a `.bak` of the previous version; `load_config()` falls back to it if the file is unreadable.
@@ -402,11 +404,11 @@ gateway/server.py         - Creates display, pages, ScreenManager, and GPIO butt
 
 ## Development Workflow
 
-Development happens on a separate machine (not the Pi Zero 2W targets). The SSH/VSCode server setup on the Pi is too slow for practical development.
+Development happens on a separate machine (macOS), not the Pi Zero 2W targets. The SSH/VSCode server setup on the Pi is too slow for practical development.
 
-- **Do not attempt to run code or tests locally** - the hardware dependencies (GPIO, I2C sensors, LoRa radio) won't be available
-- Files must be transferred to the Pi Zero 2W for testing
-- The user will run tests manually on the target device
+- **Run the test suite locally after changes:** `./run_tests.sh` (activates `.venv` itself). The tests use fakes (e.g. a scripted fake radio) and need no hardware.
+- The gateway also runs locally with the FT232H USB-SPI backend (`lora.backend: "ft232h"`), and the web UI can be previewed with `python scripts/web_demo.py`.
+- Pi-only hardware (GPIO, I2C sensors, OLED, the native-SPI radio) is only available on the targets: anything that needs it is verified there, after deploying with `/publish`.
 
 ### HTCC AB01 Parity
 

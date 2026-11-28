@@ -70,6 +70,9 @@ class LoRaTransceiver(threading.Thread):
         self._flash_duration = flash_duration
         self._flash_enabled = True  # Can be toggled via signals
         self._running = False
+        # Set by stop(): wakes the recovery-mode pause and ends a discovery
+        # early, so Ctrl+C doesn't wait out a 3 s retry or a 2-minute sweep.
+        self._stop_event = threading.Event()
         self._gateway_state = gateway_state
         self._verbose_logging = verbose_logging
         self._n2g_freq = n2g_freq  # Node to Gateway: sensors + ACKs
@@ -110,6 +113,8 @@ class LoRaTransceiver(threading.Thread):
         logger.info(f"LED flash on receive: {'enabled' if enabled else 'disabled'}")
 
     def run(self) -> None:
+        if self._stop_event.is_set():  # stop() won the race with start()
+            return
         self._running = True
         self._last_valid = time.monotonic()
         self._silence_window = self.silence_reset_s
@@ -178,6 +183,7 @@ class LoRaTransceiver(threading.Thread):
 
     def stop(self, timeout: float = 3.0) -> None:
         self._running = False
+        self._stop_event.set()
         if self.is_alive() and threading.current_thread() is not self:
             self.join(timeout)
 
@@ -215,7 +221,7 @@ class LoRaTransceiver(threading.Thread):
                 (now - self._disconnect_start) / 60.0,
             )
             self._next_reconnect_log = now + RECONNECT_LOG_INTERVAL_S
-        time.sleep(RECONNECT_INTERVAL_S)
+        self._stop_event.wait(RECONNECT_INTERVAL_S)
 
     def _note_rx(self, valid: bool | None) -> None:
         """Track receive health. valid: True = good packet, False = unreadable
@@ -334,6 +340,8 @@ class LoRaTransceiver(threading.Thread):
             delay_ms = float(request.initial_retry_ms)
 
             for attempt in range(request.retries):
+                if not self._running:
+                    break
                 # Build and send broadcast discover on G2N
                 packet, command_id = build_command_packet("discover", [], "")
                 cmd_logger.debug("FREQ to=G2N freq=%.1fMHz", self._g2n_freq)
@@ -352,7 +360,7 @@ class LoRaTransceiver(threading.Thread):
 
                 # Listen for ACKs during the backoff window
                 listen_deadline = time.monotonic() + (delay_ms / 1000.0)
-                while time.monotonic() < listen_deadline:
+                while self._running and time.monotonic() < listen_deadline:
                     self.heartbeat = time.monotonic()
                     remaining = listen_deadline - time.monotonic()
                     timeout = min(0.1, max(0.01, remaining))
@@ -387,10 +395,14 @@ class LoRaTransceiver(threading.Thread):
                 )
 
             request.nodes = sorted(discovered_nodes)
-            logger.info(
-                f"Discovery complete: {len(discovered_nodes)} node(s) found: "
-                f"{request.nodes}"
-            )
+            if not self._running:
+                request.error = "gateway is shutting down"
+                logger.info(f"Discovery aborted (shutting down): found {request.nodes}")
+            else:
+                logger.info(
+                    f"Discovery complete: {len(discovered_nodes)} node(s) found: "
+                    f"{request.nodes}"
+                )
 
         except Exception as e:
             logger.error(f"Discovery error: {e}")

@@ -1,16 +1,16 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="color-scheme" content="light dark">
+  <meta name="color-scheme" content="dark light">
   <title>Gateway · Logger</title>
   <link rel="icon" href="/static/img/favicon.jpg" type="image/jpeg">
   <link rel="stylesheet" href="/static/vendor/uPlot-1.6.31.min.css">
   <link rel="stylesheet" href="/static/css/app.css">
   <link rel="stylesheet" href="/static/css/logger.css">
   <script>
-    try { var t = JSON.parse(localStorage.getItem('gw.theme')); if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t; } catch (e) {}
+    try { if (JSON.parse(localStorage.getItem('gw.theme')) === 'light') document.documentElement.dataset.theme = 'light'; } catch (e) {}
   </script>
   <script src="/static/vendor/uPlot-1.6.31.iife.min.js"></script>
   <script type="module" src="/static/js/logger.js"></script>

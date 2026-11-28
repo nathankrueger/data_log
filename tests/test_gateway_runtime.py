@@ -18,7 +18,7 @@ import pytest
 
 import gateway.command_queue as command_queue_mod
 import gateway.transceiver as transceiver_mod
-from gateway.command_queue import CommandQueue
+from gateway.command_queue import CommandQueue, DiscoveryRequest
 from gateway.display_pages import GatewayLocalSensors, LastPacketPage
 from gateway.sensor_collection import SensorDataCollector
 from gateway.transceiver import LoRaTransceiver
@@ -284,13 +284,41 @@ class TestTransceiverHealth:
     @pytest.fixture
     def fast_recovery(self, monkeypatch):
         """Recovery mode without the real 3 s pause between attempts."""
-        monkeypatch.setattr(
-            transceiver_mod,
-            "time",
-            types.SimpleNamespace(
-                time=time.time, monotonic=time.monotonic, sleep=lambda s: time.sleep(0.001)
-            ),
+        monkeypatch.setattr(transceiver_mod, "RECONNECT_INTERVAL_S", 0.001)
+
+    def test_stop_is_prompt_while_reconnecting(self, run_transceiver):
+        """Ctrl+C with the adapter unplugged must not wait out the 3 s pause."""
+        assert transceiver_mod.RECONNECT_INTERVAL_S >= 1.0
+        radio = FakeRadio([RAISE], reconnect_results=itertools.repeat(False))
+        tx = run_transceiver(radio)
+        assert wait_until(lambda: tx._radio_disconnected and radio.reconnect_calls >= 1)
+        start = time.monotonic()
+        tx.stop()
+        assert not tx.is_alive()
+        assert time.monotonic() - start < 0.5
+
+    def test_stop_aborts_discovery(self, run_transceiver):
+        """A discovery sweep (minutes at full retries) ends as soon as stop() is called."""
+        radio = FakeRadio()
+        tx = run_transceiver(radio)
+        request = DiscoveryRequest(
+            retries=30, initial_retry_ms=5000, max_retry_ms=5000,
+            retry_multiplier=1.0, done=threading.Event(),
         )
+        assert tx.request_discovery(request)
+        assert wait_until(lambda: len(radio.sent) >= 1)
+        start = time.monotonic()
+        tx.stop()
+        assert not tx.is_alive()
+        assert time.monotonic() - start < 0.5
+        assert request.done.is_set() and request.error
+
+    def test_stop_before_run_does_not_spin(self):
+        tx = LoRaTransceiver(FakeRadio(), SensorDataCollector("gw", None), command_queue=CommandQueue())
+        tx.stop()
+        tx.start()
+        tx.join(1.0)
+        assert not tx.is_alive()
 
     def test_radio_error_reconnects_in_process(self, run_transceiver, fast_recovery):
         """An unplugged adapter is rebuilt in place; the thread never exits."""

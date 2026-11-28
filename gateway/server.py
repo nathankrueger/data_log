@@ -34,6 +34,7 @@ Usage:
 
 import argparse
 import logging
+import os
 import signal
 import sys
 import time
@@ -70,6 +71,11 @@ cmd_logger = logging.getLogger("cmd_debug")
 # restarts itself.
 HEALTH_CHECK_INTERVAL_S = 10.0
 TRANSCEIVER_STALL_S = 120.0
+
+# Exit status for a Ctrl+C that skips the rest of shutdown (128 + SIGINT, what
+# the shell reports for an interrupted program); launch_gateway_server.sh
+# treats >= 128 as "stop", not "restart".
+EXIT_INTERRUPTED = 130
 
 
 def load_config(config_path: str) -> dict:
@@ -400,14 +406,28 @@ def run_gateway(
             except Exception as e:  # noqa: BLE001 - the watchdog itself must never die
                 logger.error(f"Health check failed: {e}")
     except KeyboardInterrupt:
-        pass
+        if sys.stderr.isatty():
+            sys.stderr.write("\n")  # finish the terminal's "^C" line
     finally:
-        # A second SIGTERM must not abort cleanup (and the final history flush)
+        # Every step below is bounded, but together they can take a few
+        # seconds (a slow SF12 transmission, the final history flush). A
+        # second Ctrl+C quits at once instead of raising KeyboardInterrupt
+        # out of a join and printing a traceback. A second SIGTERM is ignored
+        # so a repeated systemd stop doesn't abort the flush.
+        def force_quit(signum, frame):
+            if sys.stderr.isatty():
+                sys.stderr.write("\n")
+            logger.warning("Interrupted again; exiting without finishing shutdown")
+            logging.shutdown()
+            os._exit(EXIT_INTERRUPTED)
+
         try:
+            signal.signal(signal.SIGINT, force_quit)
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
         except (ValueError, OSError):
             pass
-        logger.info("Shutting down...")
+        hint = " (Ctrl+C again to quit now)" if sys.stdin.isatty() else ""
+        logger.info(f"Shutting down...{hint}")
 
         def step(name, fn):
             # Each step isolated: one failure must not skip the rest
@@ -438,6 +458,7 @@ def run_gateway(
                 step("radio", radio.close)
         if led:
             step("led", led.close)
+        logger.info("Shutdown complete")
 
     if exit_code:
         logging.shutdown()
@@ -482,13 +503,23 @@ def main():
         logger.critical(f"Config file {args.config} is not valid JSON and has no usable backup: {e}")
         sys.exit(1)
 
-    # Run gateway
-    run_gateway(
-        config,
-        config_path=args.config,
-        verbose_logging=args.verbose_logging,
-        cmd_debug=args.cmd_debug,
-    )
+    # Run gateway. Once it is up, run_gateway() handles Ctrl+C itself; this
+    # catches one during startup (e.g. a slow radio init). Every thread is a
+    # daemon and at most a few seconds of readings are buffered, so it exits
+    # without the full shutdown.
+    try:
+        run_gateway(
+            config,
+            config_path=args.config,
+            verbose_logging=args.verbose_logging,
+            cmd_debug=args.cmd_debug,
+        )
+    except KeyboardInterrupt:
+        if sys.stderr.isatty():
+            sys.stderr.write("\n")
+        logger.info("Interrupted during startup")
+        logging.shutdown()
+        sys.exit(EXIT_INTERRUPTED)
 
 
 if __name__ == "__main__":

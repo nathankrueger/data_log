@@ -56,7 +56,6 @@ const ICONS = {
   search: '<circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/>',
   sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.6 4.6 6 6M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4"/>',
   moon: '<path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5z"/>',
-  contrast: '<circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17a8.5 8.5 0 0 0 0-17z" fill="currentColor" stroke="none"/>',
   chevron: '<path d="m9 6 6 6-6 6"/>',
   up: '<path d="M12 19V5M5.5 11.5 12 5l6.5 6.5"/>',
   down: '<path d="M12 5v14M5.5 12.5 12 19l6.5-6.5"/>',
@@ -269,36 +268,31 @@ const BW_KHZ = { 0: 125, 1: 250, 2: 500 };
 export const bwLabel = (code) => (code in BW_KHZ ? `${BW_KHZ[code]} kHz` : `bw ${code}`);
 
 // ---------------------------------------------------------------------------
-// Theme: auto -> light -> dark
+// Theme: dark (default) <-> light. Every click visibly changes it; the old
+// third "match system" state made one click in the cycle a no-op.
 // ---------------------------------------------------------------------------
-
-const THEMES = ['auto', 'light', 'dark'];
 
 export function initTheme() {
   const btn = $('#theme-btn');
-  let mode = prefs.get('theme', 'auto');
-  if (!THEMES.includes(mode)) mode = 'auto';
+  // Anything but an explicit 'light' (unset, or 'auto' saved by older
+  // versions) is dark, matching the inline script in each page's <head>.
+  let mode = prefs.get('theme', 'dark') === 'light' ? 'light' : 'dark';
 
   const apply = (announce) => {
-    const root = document.documentElement;
-    if (mode === 'auto') delete root.dataset.theme;
-    else root.dataset.theme = mode;
+    document.documentElement.dataset.theme = mode;
     if (btn) {
-      btn.replaceChildren(icon(mode === 'auto' ? 'contrast' : mode === 'light' ? 'sun' : 'moon'));
-      btn.title = `Theme: ${mode} (click to change)`;
+      btn.replaceChildren(icon(mode === 'light' ? 'sun' : 'moon'));
+      btn.title = `Theme: ${mode} (click for ${mode === 'light' ? 'dark' : 'light'})`;
       btn.setAttribute('aria-label', btn.title);
     }
     window.dispatchEvent(new Event('themechange'));
-    if (announce) toast(`Theme: ${mode === 'auto' ? 'match system' : mode}`);
+    if (announce) toast(`Theme: ${mode}`);
   };
 
   btn?.addEventListener('click', () => {
-    mode = THEMES[(THEMES.indexOf(mode) + 1) % THEMES.length];
+    mode = mode === 'light' ? 'dark' : 'light';
     prefs.set('theme', mode);
     apply(true);
-  });
-  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
-    if (mode === 'auto') window.dispatchEvent(new Event('themechange'));
   });
   apply(false);
 }
