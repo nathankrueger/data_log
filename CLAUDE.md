@@ -237,7 +237,7 @@ One in-process `ThreadingHTTPServer` (HTTP/1.1 keep-alive, thread per connection
 
 ### History Logger (`gateway/timeseries/`)
 
-Opt-in, for watching battery loggers away from home (at home the Pi 5 dashboard stores everything). Users create **charts** (1–8 series sharing units + a max age). A series is recorded while it is on any chart; its retention is the longest max age of those charts. One on/off switch, persisted in `<data_dir>/logger.json`; data in `<data_dir>/timeseries.db` (default `data/logger/`, gitignored).
+Opt-in, for watching battery loggers away from home (at home the Pi 5 dashboard stores everything). Users create **charts** (1–8 series sharing units + a max age). A series is recorded while it is on any chart; its retention is the longest max age of those charts. One on/off switch, persisted in `<data_dir>/logger.json` (written durably, so recording resumes after a restart, kill or power cut); data in `<data_dir>/timeseries.db` (default `data/logger/`, gitignored).
 
 - **Lean when off:** `sqlite3`, the store and the Recorder thread are only loaded when recording starts; the collector's listener hook is `None`.
 - **Storage:** `raw(sid, ts_ms, v)` and `agg(sid, tier, ts, n, vmin, vmax, vsum)`, both `WITHOUT ROWID` clustered on `(sid, [tier,] ts)`. Tiers: 60/300/1800/10800 s.
@@ -260,7 +260,7 @@ Opt-in, for watching battery loggers away from home (at home the Pi 5 dashboard 
 - **Everything keyed by radio input is bounded:** collector nodes/series (`MAX_NODES`/`MAX_SERIES`, least-recently-heard evicted), feed deque, recorder buffer (`MAX_PENDING`, newest kept), HTTP connections (`MAX_CONNECTIONS`, excess closed), request bodies (1 MB), series/time range per logger query.
 - **UI/logging bookkeeping never blocks the dashboard POST path:** `add_readings()` isolates live-state and listener failures.
 - **Renames never lose or double-count:** `rename_series` is one transaction; `Recorder.rename()` drops the accumulators of every sid involved and remaps the write buffer and key map under the buffer lock (ingest looks keys up under it too), so nothing is ever buffered under a retired sid (SQLite may reuse the number). Tests: `tests/test_aliases.py`.
-- **Self-healing storage:** a damaged `timeseries.db` (SQLITE_CORRUPT/NOTADB, see `store.is_corruption`) is moved aside as `*.corrupt-<stamp>` and recording continues on a fresh file; an unparseable `logger.json` is moved aside, and malformed chart entries are repaired on load. Nothing is ever deleted automatically.
+- **Self-healing storage:** a damaged `timeseries.db` (SQLITE_CORRUPT/NOTADB, see `store.is_corruption`) is moved aside as `*.corrupt-<stamp>` and recording continues on a fresh file; an unparseable `logger.json` is moved aside and its previous save (`logger.json.bak`) is used instead, so the recording switch survives; malformed chart entries are repaired on load. Nothing is ever deleted automatically.
 - **Web server never gives up:** bind failures retry with backoff, and an accept-loop failure rebuilds the server.
 - **Config writes are serialized** (`utils/config_persistence` holds a lock) because HTTP handlers now run concurrently.
 - **The radio must stay healthy or the process restarts.**
@@ -274,7 +274,7 @@ Opt-in, for watching battery loggers away from home (at home the Pi 5 dashboard 
 - **Shutdown (Ctrl+C / SIGTERM) is bounded and quick:** every stop joins with a timeout, and the transceiver's waits (recovery-mode pause, discovery sweep) end on its stop event. A second Ctrl+C during shutdown force-quits with exit 130 (no traceback); a second SIGTERM is ignored so the final history flush finishes. A Ctrl+C during startup exits 130 quietly.
 - **Timers use `time.monotonic()`** (command retries, ACK waits, response TTLs, discovery). Wall-clock time is only for data timestamps. History pruning is held for 24 h after a forward wall-clock jump, so a bogus clock can't wipe history.
 - **Exactly one recorder may write** the history DB: `TimeSeriesStore.set_owner()` fences out a recorder that outlived its stop; reader connections are never re-pooled across a writer close/quarantine.
-- **Config files are written durably** (fsync + rename + dir fsync) with a `.bak` of the previous version; `load_config()` falls back to it if the file is unreadable.
+- **Config files are written durably** (fsync + rename + dir fsync) with a `.bak` of the previous version; `load_config()` falls back to it if the file is unreadable. `logger.json` uses the same helper (`write_json_durably`).
 - Process lock files live in `~/.cache/data_log/` (not `/tmp`, which periodic cleaners may purge).
 - Tests for these live in `tests/test_reliability.py` (concurrency, fault injection, recovery) and `tests/test_gateway_runtime.py` (command queue timing/bounds, transceiver radio health with a scripted fake radio, packet validation). The key invariant: after any interleaving of ingest, crashes, retries and purges, every stored rollup bucket equals what the surviving raw rows imply.
 

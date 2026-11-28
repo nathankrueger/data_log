@@ -630,6 +630,57 @@ class TestServiceReliability:
         assert svc.state()["charts"] == [] and not svc.enabled
         assert list(data.glob("logger.json.corrupt-*"))
 
+    @pytest.mark.parametrize("clean_stop", [True, False])
+    def test_recording_resumes_after_a_restart(self, tmp_path, clean_stop):
+        collector, keys = seeded_collector("T")
+        first = LoggerService(tmp_path / "lg", collector=collector, flush_interval=3600)
+        first.create_chart({"series": keys})
+        first.set_enabled(True)
+        if clean_stop:
+            first.stop()  # what a reboot (SIGTERM) does: the switch stays on
+        try:
+            # Without a clean stop this is a kill or power cut: nothing ran after saving
+            again = LoggerService(tmp_path / "lg", collector=SensorDataCollector("gw", None), flush_interval=3600)
+            again.start()
+            assert again.enabled and again.recording
+            again.stop()
+        finally:
+            first.stop()
+
+    def test_config_saves_are_durable(self, tmp_path, monkeypatch):
+        import os
+        import stat
+
+        synced = []
+        real_fsync = os.fsync
+
+        def fsync(fd):
+            synced.append(stat.S_ISDIR(os.fstat(fd).st_mode))
+            return real_fsync(fd)
+
+        svc = LoggerService(tmp_path / "lg")
+        monkeypatch.setattr(os, "fsync", fsync)
+        svc.set_enabled(True)
+        svc.stop()
+        assert False in synced and True in synced  # the file, then its directory (the rename)
+
+    def test_damaged_config_falls_back_to_the_previous_save(self, tmp_path):
+        collector, keys = seeded_collector("T")
+        data = tmp_path / "lg"
+        svc = LoggerService(data, collector=collector, flush_interval=3600)
+        svc.set_enabled(True)
+        svc.create_chart({"series": keys})  # logger.json.bak now holds the switched-on state
+        svc.stop()
+        (data / "logger.json").write_text('{"enabled": tr')  # e.g. damaged on the SD card
+        again = LoggerService(data, collector=SensorDataCollector("gw", None), flush_interval=3600)
+        assert again.enabled
+        assert list(data.glob("logger.json.corrupt-*"))  # the damaged file is kept, not overwritten
+        again.start()
+        assert again.recording
+        again.set_enabled(False)  # the next save replaces it (and keeps the good backup)
+        assert json.loads((data / "logger.json").read_text())["enabled"] is False
+        assert json.loads((data / "logger.json.bak").read_text())["enabled"] is True
+
     def test_junk_config_entries_are_repaired_or_dropped(self, tmp_path):
         data = tmp_path / "lg"
         data.mkdir()

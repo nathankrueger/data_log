@@ -110,6 +110,30 @@ def load_json_with_backup(config_path) -> Any:
         return data
 
 
+def write_json_durably(config_path, obj: Any, indent: int = 2) -> None:
+    """
+    Replace a JSON file so it survives a power cut: temp file + fsync +
+    rename + directory fsync. The previous version, if it parses, is kept as
+    <file>.bak for load_json_with_backup(). Raises on failure (the original
+    file is then untouched).
+    """
+    path = Path(config_path)
+    data = (json.dumps(obj, indent=indent) + "\n").encode("utf-8")
+    with _write_lock:
+        try:
+            old = path.read_bytes()
+        except FileNotFoundError:
+            old = None
+        if old is not None:
+            try:
+                json.loads(old)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                old = None  # never replace a good backup with a damaged file
+        if old is not None:
+            _atomic_write(_backup_path(path), old)
+        _atomic_write(path, data)
+
+
 def _atomic_write(path: Path, data: bytes) -> None:
     fd, tmp_path = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:

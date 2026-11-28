@@ -26,7 +26,6 @@ import math
 import os
 import re
 import secrets
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -45,6 +44,7 @@ from gateway.timeseries.constants import (
     RETENTION_MIN_S,
     TIERS,
 )
+from utils.config_persistence import BACKUP_SUFFIX, write_json_durably
 
 logger = logging.getLogger(__name__)
 
@@ -171,26 +171,30 @@ class LoggerService:
     def _load(self) -> dict:
         """
         Load logger.json defensively: anything malformed is dropped or
-        repaired rather than allowed to raise later, and an unparseable file
-        is moved aside (not overwritten) so chart setups can be recovered.
+        repaired rather than allowed to raise later. An unparseable file is
+        moved aside (not overwritten) so chart setups can be recovered, and
+        the previous save (logger.json.bak) is used instead, so the recording
+        switch and charts survive a damaged file.
         """
         cfg = {"version": CONFIG_VERSION, "enabled": False, "charts": [], "series_meta": {}}
         try:
-            with open(self._config_path) as f:
-                data = json.load(f)
+            raw = self._config_path.read_bytes()
         except FileNotFoundError:
             return cfg
         except OSError as e:
             logger.error(f"Could not read {self._config_path}: {e} (starting with empty config)")
             return cfg
+        try:
+            data = json.loads(raw)
+            problem = None if isinstance(data, dict) else "does not hold an object"
         except ValueError as e:
-            logger.error(f"{self._config_path} is not valid JSON: {e}")
+            problem = f"is not valid JSON: {e}"
+        if problem:
+            logger.error(f"{self._config_path} {problem}")
             self._quarantine_config()
-            return cfg
-        if not isinstance(data, dict):
-            logger.error(f"{self._config_path} does not hold an object")
-            self._quarantine_config()
-            return cfg
+            data = self._load_backup()
+            if data is None:
+                return cfg
 
         cfg["enabled"] = data.get("enabled") is True
         charts = data.get("charts")
@@ -207,6 +211,21 @@ class LoggerService:
             }
         return cfg
 
+    def _load_backup(self) -> dict | None:
+        bak = self._config_path.with_name(CONFIG_NAME + BACKUP_SUFFIX)
+        try:
+            data = json.loads(bak.read_bytes())
+        except FileNotFoundError:
+            data = None
+        except (OSError, ValueError) as e:
+            logger.error(f"Backup {bak} is unusable too: {e}")
+            data = None
+        if not isinstance(data, dict):
+            logger.error("Starting the history logger with an empty config")
+            return None
+        logger.warning(f"Recovered the history logger config from {bak}")
+        return data
+
     def _quarantine_config(self) -> None:
         stamp = time.strftime("%Y%m%d-%H%M%S")
         dst = self._config_path.with_name(f"{CONFIG_NAME}.corrupt-{stamp}")
@@ -217,21 +236,11 @@ class LoggerService:
             logger.error(f"Could not move aside {self._config_path}: {e}")
 
     def _save(self) -> None:
+        # The recording switch must survive a power cut right after it is
+        # flipped (fsync + rename + directory fsync), and a damaged file
+        # falls back to the previous version (logger.json.bak) on load
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=self.data_dir, prefix=".logger-", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w") as f:
-                json.dump(self._cfg, f, indent=2)
-                f.write("\n")
-                f.flush()
-                os.fsync(f.fileno())  # survive a power cut right after saving
-            os.replace(tmp, self._config_path)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+        write_json_durably(self._config_path, self._cfg, indent=2)
 
     # -------------------------------------------------------------------------
     # Lifecycle
