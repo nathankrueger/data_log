@@ -303,6 +303,10 @@ class SensorDataCollector:
                 "timestamp": reading.timestamp,
                 "category": "Local Sensors" if is_local else "Remote Sensors",
                 "tags": tags,
+                # Explicit identity, so the dashboard never has to infer it from
+                # tags: the name this node publishes under, and its radio id.
+                "node": name,
+                "node_id": node_id,
             })
 
         if not datapoints:

@@ -160,6 +160,17 @@ class TestCollector:
         assert plain["id"] == "ab01_8_bme280_temperature"
         assert plain["tags"] == ["ab01-8", "bme280", "lora"]
 
+    def test_datapoints_carry_explicit_node_and_radio_id(self):
+        """The dashboard keys node identity on these fields (not on tags), aliased or not."""
+        c = SensorDataCollector("gw", dashboard_client=object())
+        c.set_aliases({"ab01-7": "Patio"})
+        c.add_readings("ab01-7", readings(("Temperature", "C", 20.5)), rssi=-80)
+        c.add_readings("ab01-8", readings(("Temperature", "C", 15.0)), rssi=-90)
+        aliased = c._post_queue.get_nowait().datapoints[0]
+        plain = c._post_queue.get_nowait().datapoints[0]
+        assert (aliased["node"], aliased["node_id"]) == ("Patio", "ab01-7")
+        assert (plain["node"], plain["node_id"]) == ("ab01-8", "ab01-8")
+
     def test_live_state_keeps_radio_id_and_name(self):
         c = SensorDataCollector("gw", None)
         c.set_aliases({"ab01-7": "Patio"})
