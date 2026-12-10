@@ -310,6 +310,7 @@ def run_gateway(
             exit_code = 1
         else:
             logger.info("Continuing without LoRa transceiver (lora.required is false)")
+            command_server.set_lora_error(str(e))
 
     if link_sensors and lora_transceiver is None:
         logger.warning("LoRa link sensors configured but LoRa is unavailable")

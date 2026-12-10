@@ -84,6 +84,11 @@ class LoRaTransceiver(threading.Thread):
         self._radio_disconnected = False
         self._disconnect_start: float = 0.0
         self._next_reconnect_log: float = 0.0
+        # Wall-clock times for health() / GET /api/health (monotonic times
+        # can't be shown to a person). disconnected_since is None while the
+        # radio is up; last_packet_at is None until the first valid packet.
+        self.disconnected_since: float | None = None
+        self.last_packet_at: float | None = None
 
         # Health (read by the gateway's main-loop watchdog)
         # Refreshed every loop iteration, including while reconnecting: an
@@ -176,8 +181,11 @@ class LoRaTransceiver(threading.Thread):
                 logger.warning(
                     "Radio error (%s). Entering recovery mode.", e
                 )
-                self._radio_disconnected = True
+                # Times first: health() reads the flag from another thread and
+                # must never see "disconnected" without a since.
                 self._disconnect_start = time.monotonic()
+                self.disconnected_since = time.time()
+                self._radio_disconnected = True
                 # Schedule first "still trying" log 5 min after disconnect.
                 self._next_reconnect_log = self._disconnect_start + RECONNECT_LOG_INTERVAL_S
 
@@ -190,6 +198,18 @@ class LoRaTransceiver(threading.Thread):
     # -------------------------------------------------------------------------
     # Radio health
     # -------------------------------------------------------------------------
+
+    def health(self) -> dict:
+        """Radio state for GET /api/health. Called from web-server threads;
+        every field is a single attribute read, so no lock is needed."""
+        return {
+            "connected": not self._radio_disconnected,
+            "disconnected_since": self.disconnected_since,
+            "last_packet_at": self.last_packet_at,
+            "loop_age_s": round(time.monotonic() - self.heartbeat, 1),
+            "reconnects": self.reconnects,
+            "resets": self.resets,
+        }
 
     def _try_reconnect(self) -> None:
         """One recovery-mode attempt to rebuild the radio stack."""
@@ -207,6 +227,7 @@ class LoRaTransceiver(threading.Thread):
         if ok:
             logger.info("Radio reconnected after %.1fs", now - self._disconnect_start)
             self._radio_disconnected = False
+            self.disconnected_since = None
             self.reconnects += 1
             # Fresh radio: restart the receive-health bookkeeping
             self._bad_rx = 0
@@ -231,6 +252,7 @@ class LoRaTransceiver(threading.Thread):
             self._bad_rx = 0
             self._last_valid = now
             self._silence_window = self.silence_reset_s
+            self.last_packet_at = time.time()
         elif valid is False:
             self._bad_rx += 1
             if self._bad_rx >= BAD_RX_RESET_COUNT:

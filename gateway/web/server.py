@@ -82,6 +82,10 @@ class WebContext:
         self.aliases = None  # NodeAliases (node names)
         self.node_order: list[str] = []  # UI card order, persisted as web.node_order
         self.hostname = socket.gethostname()
+        # Set when the LoRa radio failed to start and the gateway carried on
+        # without it (lora.required: false); reported by GET /api/health.
+        self.lora_error: str | None = None
+        self.lora_error_at: float | None = None
 
 
 def build_router(ctx: WebContext) -> Router:
@@ -340,6 +344,10 @@ class WebServer(threading.Thread):
 
     def set_transceiver(self, transceiver) -> None:
         self.context.transceiver = transceiver
+
+    def set_lora_error(self, message: str) -> None:
+        self.context.lora_error = message
+        self.context.lora_error_at = time.time()
 
     def set_sensor_collector(self, collector) -> None:
         self.context.collector = collector

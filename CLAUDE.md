@@ -54,7 +54,7 @@ data_log/
 │   │   ├── core.py            # Request/Response/StreamResponse/Router/HTTPError
 │   │   ├── static_files.py    # Cached static serving (ETag, gzip)
 │   │   ├── routes_commands.py # /command, /discover, /gateway/*, /{cmd}, /{cmd}/{node} (registered LAST)
-│   │   ├── routes_live.py     # /api/status, /api/readings, /api/feed, /api/params
+│   │   ├── routes_live.py     # /api/status, /api/readings, /api/feed, /api/params, /api/health
 │   │   ├── routes_aliases.py  # /api/aliases, /api/aliases/rename (node names)
 │   │   ├── routes_logger.py   # /api/logger/*
 │   │   ├── routes_pages.py    # /, /logger, /static/*, /favicon.ico
@@ -271,6 +271,7 @@ Opt-in, for watching battery loggers away from home (at home the Pi 5 dashboard 
   - **Recovery mode:** any exception in the transceiver loop puts it into recovery mode. Recovery mode rebuilds the radio stack in place every 3 s until it works (`RFM9xRadio.reconnect()`, e.g. FT232H unplug/replug), then retunes to N2G. The web UI and logger stay up meanwhile, and the heartbeat keeps beating.
   - **Restart:** the main loop checks transceiver liveness and its heartbeat (120 s). If either fails, it exits with code 1, and systemd or `scripts/launch_gateway_server.sh` restarts the gateway. The launch script supervises itself when it isn't running under systemd.
   - **Boot:** a radio that fails at boot also exits 1, unless `lora.required` is false.
+  - **Recovery mode can't fix everything, so it's reported.** On 2026-12-06 manserv's Pi 5 USB controller died (`xhci-hcd: HC died`); the FT232H vanished and the gateway sat in recovery mode for 3.7 days while systemd, and so the dashboard, said it was running. Only a reboot revives a dead host controller. `GET /api/health` (`health_snapshot()` in `routes_live.py`) returns the dashboard's generic health contract: `ok` (`true` / `false` / `null` = unknown, e.g. the radio not up yet), a short `summary`, `since` (epoch the problem started) and `radio` (`LoRaTransceiver.health()`: `connected`, `disconnected_since`, `last_packet_at` wall-clock, `loop_age_s`, `reconnects`, `resets`). Not ok when the radio is disconnected, the radio loop hasn't beaten for `LOOP_STALL_WARN_S` (45 s, before the 120 s restart), or LoRa failed to start (`lora.required: false`). The rpi_server_cockpit dashboard polls it via the gateway service's `health_url` and shows the Gateway tile as degraded. `disconnected_since` is written before the flag, so a reader never sees "disconnected" without a time.
 - **Shutdown (Ctrl+C / SIGTERM) is bounded and quick:** every stop joins with a timeout, and the transceiver's waits (recovery-mode pause, discovery sweep) end on its stop event. A second Ctrl+C during shutdown force-quits with exit 130 (no traceback); a second SIGTERM is ignored so the final history flush finishes. A Ctrl+C during startup exits 130 quietly.
 - **Timers use `time.monotonic()`** (command retries, ACK waits, response TTLs, discovery). Wall-clock time is only for data timestamps. History pruning is held for 24 h after a forward wall-clock jump, so a bogus clock can't wipe history.
 - **Exactly one recorder may write** the history DB: `TimeSeriesStore.set_owner()` fences out a recorder that outlived its stop; reader connections are never re-pooled across a writer close/quarantine.

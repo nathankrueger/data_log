@@ -13,8 +13,51 @@ from gateway.sensor_collection import SensorDataCollector
 from gateway.timeseries import LoggerService
 from gateway.web import WebServer
 from gateway.web.core import HTTPError, Request, Router, dumps
+from gateway.web.routes_live import LOOP_STALL_WARN_S, health_snapshot
+from gateway.web.server import WebContext
 from utils.gateway_state import GatewayState
 from utils.protocol import SensorReading
+
+
+class FakeTransceiver:
+    def __init__(self, **radio):
+        self.radio = {"connected": True, "disconnected_since": None, "last_packet_at": None,
+                      "loop_age_s": 0.1, "reconnects": 0, "resets": 0, **radio}
+
+    def health(self):
+        return dict(self.radio)
+
+
+class TestHealth:
+    """GET /api/health: the dashboard's view of whether the radio works."""
+
+    def ctx(self, transceiver=None):
+        ctx = WebContext(CommandQueue())
+        ctx.transceiver = transceiver
+        return ctx
+
+    def test_connected_radio_is_ok(self):
+        h = health_snapshot(self.ctx(FakeTransceiver(last_packet_at=1000.0)), now=1010.0)
+        assert h["ok"] is True and h["since"] is None
+        assert h["radio"]["last_packet_at"] == 1000.0
+
+    def test_disconnected_radio_is_not_ok_since_the_unplug(self):
+        h = health_snapshot(self.ctx(FakeTransceiver(connected=False, disconnected_since=500.0)), now=9000.0)
+        assert h["ok"] is False and h["summary"] == "Radio disconnected" and h["since"] == 500.0
+
+    def test_stalled_radio_loop_is_not_ok(self):
+        h = health_snapshot(self.ctx(FakeTransceiver(loop_age_s=LOOP_STALL_WARN_S + 5)), now=1000.0)
+        assert h["ok"] is False and h["since"] == pytest.approx(1000.0 - LOOP_STALL_WARN_S - 5)
+
+    def test_radio_not_up_yet_is_unknown_not_a_fault(self):
+        h = health_snapshot(self.ctx(None), now=1.0)
+        assert h["ok"] is None
+
+    def test_radio_that_failed_to_start_is_not_ok(self):
+        ctx = self.ctx(None)
+        ctx.lora_error, ctx.lora_error_at = "libusb: no device", 42.0
+        h = health_snapshot(ctx, now=100.0)
+        assert h["ok"] is False and h["since"] == 42.0 and h["detail"] == "libusb: no device"
 
 
 def readings(*pairs):
@@ -175,6 +218,13 @@ class TestServer:
         assert data["feed"]["count"] == 1  # shown while the feed card is collapsed
         status, body, _ = get(f"{base}/api/readings?after=0")
         assert json.loads(body)["readings"][0]["value"] == 20.0
+
+    def test_health_route(self, server):
+        """Wired ahead of the /{cmd} catch-all, and never queues a command."""
+        base, _, queue = server
+        status, body, _ = get(f"{base}/api/health")
+        assert status == 200 and json.loads(body)["ok"] is None  # no radio wired in this fixture
+        assert queue.flush() == 0
 
     def test_unicast_command_times_out_cleanly(self, server):
         base, _, _ = server

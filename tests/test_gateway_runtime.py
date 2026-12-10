@@ -348,6 +348,34 @@ class TestTransceiverHealth:
         tx.stop()  # while the fast sleep is still patched in
         assert not tx.is_alive()
 
+    def test_health_reports_an_unplugged_radio(self, run_transceiver, fast_recovery):
+        """health() (behind GET /api/health) shows an unplug for as long as it
+        lasts, with when it started, and clears on reconnect."""
+        collector = SensorDataCollector("gw", None)
+        replugged = threading.Event()
+
+        def reconnects():
+            while not replugged.is_set():
+                yield False
+            while True:
+                yield True
+
+        radio = FakeRadio([sensor_packet(), RAISE, sensor_packet(value=2.0)], reconnect_results=reconnects())
+        before = time.time()
+        tx = run_transceiver(radio, collector=collector)
+        assert wait_until(lambda: not tx.health()["connected"])
+        health = tx.health()
+        assert before <= health["disconnected_since"] <= time.time()
+        assert health["last_packet_at"] is not None  # the packet heard before the unplug
+        assert wait_until(lambda: radio.reconnect_calls > 3)
+        assert not tx.health()["connected"]  # still down while reconnects keep failing
+
+        replugged.set()
+        assert wait_until(lambda: collector.feed_info()["seq"] == 2)
+        health = tx.health()
+        assert health["connected"] and health["disconnected_since"] is None
+        assert health["reconnects"] == 1 and health["loop_age_s"] < 5
+
     def test_reconnect_that_raises_does_not_kill_the_thread(self, run_transceiver, fast_recovery):
         collector = SensorDataCollector("gw", None)
         radio = FakeRadio([RAISE, sensor_packet()], reconnect_results=[RAISE, RAISE, True])
